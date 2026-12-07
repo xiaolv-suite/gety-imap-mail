@@ -1,6 +1,6 @@
-import { assert, assertEquals } from 'jsr:@std/assert@1';
+import { assert, assertEquals, assertRejects } from 'jsr:@std/assert@1';
 import { startFakeImap } from '../../dev/fake-imap/server.ts';
-import ImapMailConnector from '../../src/index.ts';
+import ImapMailConnector, { __testing } from '../../src/index.ts';
 import type { ManifestConfig } from '../../src/gen/manifest.d.ts';
 import type { PollResult } from '@gety-ai/connector-sdk';
 
@@ -23,6 +23,7 @@ function connector(
 	dataDir: string,
 	lastState: unknown = null,
 	maxMessages = 200,
+	extra: Record<string, unknown> = {},
 ): ImapMailConnector {
 	const instance = new ImapMailConnector() as unknown as ConnectorInternals;
 	instance.config = {
@@ -34,6 +35,8 @@ function connector(
 		since_days: 90,
 		max_messages: maxMessages,
 		verify_tls: false,
+		provider: 'custom',
+		...extra,
 	} as unknown as ManifestConfig;
 	instance.lastState = lastState;
 	instance.dataDir = dataDir;
@@ -283,4 +286,209 @@ Deno.test('sync: oversized mail becomes a stub with skipped_large', async () => 
 		await server.close();
 		await Deno.remove(dataDir, { recursive: true });
 	}
+});
+
+Deno.test('sync: three account slots sync independently', async () => {
+	const servers = await Promise.all([
+		startFakeImap({
+			tls: { cert, key },
+			username: 'one@example.com',
+			password: 'one-token',
+		}),
+		startFakeImap({
+			tls: { cert, key },
+			username: 'two@example.com',
+			password: 'two-token',
+		}),
+		startFakeImap({
+			tls: { cert, key },
+			username: 'three@example.com',
+			password: 'three-token',
+		}),
+	]);
+	const dataDir = await Deno.makeTempDir();
+	try {
+		servers[0].append('INBOX', 'Subject: one\r\n\r\nfirst');
+		servers[1].append('INBOX', 'Subject: two-a\r\n\r\na');
+		servers[1].append('INBOX', 'Subject: two-b\r\n\r\nb');
+		servers[2].append('INBOX', 'Subject: three\r\n\r\nthird');
+		const results = await poll(connector(
+			servers[0].port,
+			dataDir,
+			null,
+			200,
+			{
+				username: 'one@example.com',
+				password: 'one-token',
+				p2_provider: 'custom',
+				p2_server: `127.0.0.1:${servers[1].port}`,
+				p2_username: 'two@example.com',
+				p2_password: 'two-token',
+				p3_provider: 'custom',
+				p3_server: `127.0.0.1:${servers[2].port}`,
+				p3_username: 'three@example.com',
+				p3_password: 'three-token',
+			},
+		));
+		const docs = upserts(results).filter((doc) => doc != null);
+		assertEquals(docs.length, 4);
+		const slots = new Set(
+			docs.map((doc) => (doc.metadata as Record<string, unknown>).account_slot),
+		);
+		assertEquals([...slots].sort(), [1, 2, 3]);
+		const state = results.at(-1)?.state as {
+			folders: Record<string, unknown>;
+		};
+		assert(Object.hasOwn(state.folders, 'INBOX'));
+		assert(
+			Object.hasOwn(
+				state.folders,
+				'two@example.com@127.0.0.1#2#INBOX',
+			),
+		);
+		assert(
+			Object.hasOwn(
+				state.folders,
+				'three@example.com@127.0.0.1#3#INBOX',
+			),
+		);
+		const snapshots = [...Deno.readDirSync(`${dataDir}/uid/`)];
+		assertEquals(snapshots.length, 3);
+	} finally {
+		for (const server of servers) await server.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('sync: account error names the slot', async () => {
+	const first = await startFakeImap({
+		tls: { cert, key },
+		username: 'one@example.com',
+		password: 'one-token',
+	});
+	const second = await startFakeImap({
+		tls: { cert, key },
+		username: 'two@example.com',
+		password: 'two-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		first.append('INBOX', 'Subject: ok\r\n\r\nok');
+		const instance = connector(first.port, dataDir, null, 200, {
+			username: 'one@example.com',
+			password: 'one-token',
+			p2_provider: 'custom',
+			p2_server: `127.0.0.1:${second.port}`,
+			p2_username: 'two@example.com',
+			p2_password: 'wrong-token',
+		});
+		await assertRejects(() => poll(instance), Error, '账号 2');
+	} finally {
+		await first.close();
+		await second.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('sync: one account budget is shared across folders', async () => {
+	const server = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+		folders: ['INBOX', 'Sent'],
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		for (let i = 0; i < 3; i += 1) {
+			server.append('INBOX', `Subject: inbox ${i}\r\n\r\nbody`);
+			server.append('Sent', `Subject: sent ${i}\r\n\r\nbody`);
+		}
+		const results = await poll(connector(server.port, dataDir, null, 3, {
+			folders: 'INBOX,Sent',
+		}));
+		assert(upserts(results).length <= 3);
+	} finally {
+		await server.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('sync: OTP digits are absent from document metadata', async () => {
+	const server = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		server.append(
+			'INBOX',
+			'Subject: 您的验证码是 482913\r\nFrom: bank@example.com\r\n\r\n验证码 482913，5 分钟内有效。',
+		);
+		const results = await poll(connector(server.port, dataDir));
+		const docs = upserts(results).filter((doc) => doc != null);
+		assertEquals(docs.length, 1);
+		const payload = JSON.stringify(docs[0]);
+		assert(!payload.includes('482913'), 'OTP digits leaked');
+		assertEquals(docs[0].title.includes('482913'), false);
+	} finally {
+		await server.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('sync: connection errors map to the actionable message', async () => {
+	const listener = Deno.listen({ hostname: '127.0.0.1', port: 0 });
+	const port = (listener.addr as Deno.NetAddr).port;
+	listener.close();
+	const dataDir = await Deno.makeTempDir();
+	try {
+		const instance = connector(port, dataDir);
+		await assertRejects(
+			() => poll(instance),
+			Error,
+			'无法连接 127.0.0.1',
+		);
+	} finally {
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('config: provider preset and duplicate accounts', () => {
+	const base = {
+		server: '',
+		security: 'ssl',
+		username: 'a@qq.com',
+		password: 'token',
+		folders: 'INBOX',
+		since_days: 90,
+		max_messages: 200,
+		verify_tls: true,
+		provider: 'qq',
+	};
+	const normalized = __testing.normalizeConfig(
+		base as unknown as ManifestConfig,
+	);
+	assertEquals(normalized.accounts.length, 1);
+	assertEquals(normalized.accounts[0].host, 'imap.qq.com');
+	assertEquals(normalized.accounts[0].port, 993);
+
+	let failed = false;
+	try {
+		__testing.normalizeConfig({
+			...base,
+			p2_provider: 'qq',
+			p2_username: 'a@qq.com',
+			p2_password: 'token',
+		} as unknown as ManifestConfig);
+	} catch (error) {
+		failed = /同一个邮箱/.test(String(error));
+	}
+	assert(failed);
+
+	const off = __testing.normalizeConfig({
+		...base,
+		p2_provider: 'off',
+	} as unknown as ManifestConfig);
+	assertEquals(off.accounts.length, 1);
 });

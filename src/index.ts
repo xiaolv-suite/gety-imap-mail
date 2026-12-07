@@ -32,6 +32,7 @@ import { ImapSession, type MessageMeta } from './imap/session.ts';
 import type { MailFolder } from './imap/provider.ts';
 import { parseServer, resolveFolder } from './imap/provider.ts';
 import { parseEmail } from './mail/parse/index.ts';
+import { renderEmail, sanitizeEmailSubject } from './mail/templates/index.ts';
 import {
 	docIdsForUids,
 	emptySnapshot,
@@ -54,23 +55,40 @@ const MASS_DELETE_MIN = 50;
 
 const SEARCH_DATE_BUDGET = 3650;
 
-interface NormalizedConfig {
-	server: string;
+/** 预设邮箱：provider -> host:port。 */
+const PROVIDER_HOSTS: Record<string, { host: string; port: number }> = {
+	'163': { host: 'imap.163.com', port: 993 },
+	'126': { host: 'imap.126.com', port: 993 },
+	qq: { host: 'imap.qq.com', port: 993 },
+	gmail: { host: 'imap.gmail.com', port: 993 },
+	icloud: { host: 'imap.mail.me.com', port: 993 },
+	fastmail: { host: 'imap.fastmail.com', port: 993 },
+};
+
+interface AccountConfig {
+	slot: number;
+	provider: string;
 	host: string;
+	port: number;
 	security: 'ssl' | 'starttls';
 	username: string;
 	password: string;
+	accountId: string;
+}
+
+interface NormalizedConfig {
+	accounts: AccountConfig[];
 	folders: string[];
 	sinceDays: number;
 	maxMessages: number;
 	verifyTls: boolean;
-	accountId: string;
 	appVersion: string;
 }
 
-interface SyncContext {
+interface FolderContext {
 	session: ImapSession;
 	state: ImapState;
+	account: AccountConfig;
 	config: NormalizedConfig;
 	budget: { remaining: number };
 	signal: AbortSignal;
@@ -81,64 +99,86 @@ export default class ImapMailConnector
 	async *poll(): AsyncGenerator<PollResult, void, unknown> {
 		const config = normalizeConfig(this.config);
 		const state = normalizeState(this.lastState);
-		const budget = { remaining: config.maxMessages };
 		const signal = this.signal;
 
-		signal.throwIfAborted();
-		const session = await ImapSession.open({
-			server: config.server,
-			security: config.security,
-			verifyTls: config.verifyTls,
-			username: config.username,
-			password: config.password,
-			appVersion: config.appVersion,
-			signal,
-		});
-
-		try {
-			const folders = await session.list();
-			for (const requested of config.folders) {
-				signal.throwIfAborted();
-				const folder = resolveFolder(requested, folders);
-				if (!folder) {
-					throw new Error(
-						`找不到文件夹 "${requested}"。服务器上的文件夹：${
-							folders.map((item) => item.decoded).join('、') ||
-							'(无)'
-						}`,
+		for (const account of config.accounts) {
+			signal.throwIfAborted();
+			let session: ImapSession;
+			try {
+				session = await ImapSession.open({
+					server: `${account.host}:${account.port}`,
+					security: account.security,
+					verifyTls: config.verifyTls,
+					username: account.username,
+					password: account.password,
+					appVersion: config.appVersion,
+					signal,
+				});
+			} catch (error) {
+				throw accountError(account, error);
+			}
+			try {
+				const folders = await session.list();
+				// 每个账号一份预算，跨该账号的所有文件夹共用。
+				const budget = { remaining: config.maxMessages };
+				for (const requested of config.folders) {
+					signal.throwIfAborted();
+					const folder = resolveFolder(requested, folders);
+					if (!folder) {
+						throw new Error(
+							`找不到文件夹 "${requested}"。服务器上的文件夹：${
+								folders.map((item) => item.decoded).join('、') ||
+								'(无)'
+							}`,
+						);
+					}
+					const namespace = account.slot === 1
+						? folder.wire
+						: `${account.accountId}#${account.slot}#${folder.wire}`;
+					console.info(
+						`IMAP: 账号 ${account.slot} (${account.username}) syncing ${folder.decoded}`,
+					);
+					yield* this.#syncFolder(
+						{
+							session,
+							state,
+							account,
+							config,
+							budget,
+							signal,
+						},
+						folder,
+						namespace,
 					);
 				}
-				console.info(`IMAP: syncing ${folder.decoded}`);
-				yield* this.#syncFolder({
-					session,
-					state,
-					config,
-					budget,
-					signal,
-				}, folder);
+			} catch (error) {
+				throw accountError(account, error);
+			} finally {
+				await session.close();
 			}
-		} finally {
-			await session.close();
 		}
 
 		console.info(
-			`IMAP: poll done, state ${estimateStateBytes(state)} bytes`,
+			`IMAP: poll done, ${config.accounts.length} account(s), state ${
+				estimateStateBytes(state)
+			} bytes`,
 		);
 		yield { updates: [], state };
 	}
 
 	async *#syncFolder(
-		context: SyncContext,
+		context: FolderContext,
 		folder: MailFolder,
+		namespace: string,
 	): AsyncGenerator<PollResult, void, unknown> {
-		const { session, state, config, budget, signal } = context;
+		const { session, state, account, config, budget, signal } = context;
 		const wire = folder.wire;
-		const key = folderKey(wire);
+		const key = folderKey(namespace);
 		const status = await session.examine(wire);
 		const validity = status.uidValidity;
 
-		const snapshot = await loadSnapshot(this.dataDir, wire);
-		let folderState = getFolderState(state, wire);
+		const snapshot = await loadSnapshot(this.dataDir, namespace);
+		let folderState = getFolderState(state, namespace);
 		let snapshotState: UidSnapshot | null = snapshot.status === 'ok'
 			? snapshot.snapshot
 			: null;
@@ -152,7 +192,7 @@ export default class ImapMailConnector
 			const known = snapshotState?.entries ?? new Map<number, string>();
 			if (!snapshotState || known.size === 0) {
 				console.info(
-					`IMAP: ${folder.decoded} UIDVALIDITY 变化但本地 UID 快照缺失/为空，旧文档未能删除；重建后可能有残留，可在 Gety 里执行「重建索引」`,
+					`IMAP: 账号 ${account.slot} ${folder.decoded} UIDVALIDITY 变化但本地 UID 快照缺失/为空，旧文档未能删除；重建后可能有残留，可在 Gety 里执行「重建索引」`,
 				);
 			}
 			yield* this.#deleteBatches(
@@ -164,7 +204,11 @@ export default class ImapMailConnector
 					known.keys(),
 				),
 			);
-			snapshotState = await resetSnapshot(this.dataDir, wire, validity);
+			snapshotState = await resetSnapshot(
+				this.dataDir,
+				namespace,
+				validity,
+			);
 			folderState = createFolderState(
 				validity,
 				status.uidNext,
@@ -172,15 +216,23 @@ export default class ImapMailConnector
 			);
 			state.folders[key] = folderState;
 			console.info(
-				`IMAP: ${folder.decoded} uidvalidity -> ${validity}, rebuilt`,
+				`IMAP: 账号 ${account.slot} ${folder.decoded} uidvalidity -> ${validity}, rebuilt`,
 			);
 		} else if (!folderState) {
 			if (
 				snapshotState && snapshotState.uidValidity !== validity
 			) {
-				snapshotState = await resetSnapshot(this.dataDir, wire, validity);
+				snapshotState = await resetSnapshot(
+					this.dataDir,
+					namespace,
+					validity,
+				);
 			} else if (!snapshotState) {
-				snapshotState = await resetSnapshot(this.dataDir, wire, validity);
+				snapshotState = await resetSnapshot(
+					this.dataDir,
+					namespace,
+					validity,
+				);
 			}
 			folderState = createFolderState(
 				validity,
@@ -189,11 +241,15 @@ export default class ImapMailConnector
 			);
 			state.folders[key] = folderState;
 			console.info(
-				`IMAP: ${folder.decoded} first sync from UID ${folderState.lastUid}`,
+				`IMAP: 账号 ${account.slot} ${folder.decoded} first sync from UID ${folderState.lastUid}`,
 			);
-		} else if (needsUidValidityReset(state, wire, validity)) {
+		} else if (needsUidValidityReset(state, namespace, validity)) {
 			// 已由上面的 validityChanged 分支覆盖；保留兜底以防状态被外部改写。
-			snapshotState = await resetSnapshot(this.dataDir, wire, validity);
+			snapshotState = await resetSnapshot(
+				this.dataDir,
+				namespace,
+				validity,
+			);
 			folderState = createFolderState(
 				validity,
 				status.uidNext,
@@ -204,13 +260,14 @@ export default class ImapMailConnector
 
 		if (!snapshotState) {
 			console.info(
-				`IMAP: ${folder.decoded} snapshot ${snapshot.status}, rebuilding`,
+				`IMAP: 账号 ${account.slot} ${folder.decoded} snapshot ${snapshot.status}, rebuilding`,
 			);
 			snapshotState = await this.#rebuildSnapshot(
 				session,
-				wire,
+				namespace,
 				validity,
-				config,
+				account,
+				wire,
 			);
 		}
 
@@ -234,18 +291,18 @@ export default class ImapMailConnector
 				session,
 				wire,
 				validity,
-				config,
+				account,
 				batch,
 			);
 			if (built.updates.length > 0) yield { updates: built.updates };
 			folderState = advanceIncremental(folderState, batch);
 			state.folders[key] = folderState;
 			snapshotState = setSnapshotEntries(snapshotState, built.entries);
-			await saveSnapshot(this.dataDir, wire, snapshotState);
+			await saveSnapshot(this.dataDir, namespace, snapshotState);
 			// 已尝试的 UID 都计入本轮预算（含抓取前被删除的）。
 			budget.remaining -= batch.length;
 			console.info(
-				`IMAP: ${folder.decoded} new ${batch.length} (${built.missing.length} missing), remaining budget ${budget.remaining}`,
+				`IMAP: 账号 ${account.slot} ${folder.decoded} new ${batch.length} (${built.missing.length} missing), remaining budget ${budget.remaining}`,
 			);
 		}
 
@@ -268,7 +325,7 @@ export default class ImapMailConnector
 					session,
 					wire,
 					validity,
-					config,
+					account,
 					batch,
 				);
 				if (built.updates.length > 0) {
@@ -280,10 +337,10 @@ export default class ImapMailConnector
 					snapshotState,
 					built.entries,
 				);
-				await saveSnapshot(this.dataDir, wire, snapshotState);
+				await saveSnapshot(this.dataDir, namespace, snapshotState);
 				budget.remaining -= batch.length;
 				console.info(
-					`IMAP: ${folder.decoded} backfill ${batch.length} (${built.missing.length} missing), remaining budget ${budget.remaining}`,
+					`IMAP: 账号 ${account.slot} ${folder.decoded} backfill ${batch.length} (${built.missing.length} missing), remaining budget ${budget.remaining}`,
 				);
 			}
 			if (
@@ -312,7 +369,7 @@ export default class ImapMailConnector
 				);
 				snapshotState = await resetSnapshot(
 					this.dataDir,
-					wire,
+					namespace,
 					validity,
 				);
 				folderState = createFolderState(
@@ -322,7 +379,7 @@ export default class ImapMailConnector
 				);
 				state.folders[key] = folderState;
 				console.info(
-					`IMAP: ${folder.decoded} ${removed.length} uids vanished, treated as rebuild`,
+					`IMAP: 账号 ${account.slot} ${folder.decoded} ${removed.length} uids vanished, treated as rebuild`,
 				);
 			} else {
 				if (removed.length > 0) {
@@ -333,9 +390,13 @@ export default class ImapMailConnector
 						snapshotState,
 						removed,
 					);
-					await saveSnapshot(this.dataDir, wire, snapshotState);
+					await saveSnapshot(
+						this.dataDir,
+						namespace,
+						snapshotState,
+					);
 					console.info(
-						`IMAP: ${folder.decoded} deleted ${removed.length}`,
+						`IMAP: 账号 ${account.slot} ${folder.decoded} deleted ${removed.length}`,
 					);
 				}
 				folderState = completeFullScan(folderState);
@@ -356,9 +417,10 @@ export default class ImapMailConnector
 
 	async #rebuildSnapshot(
 		session: ImapSession,
-		folder: string,
+		namespace: string,
 		uidValidity: string,
-		config: NormalizedConfig,
+		account: AccountConfig,
+		folder: string,
 	): Promise<UidSnapshot> {
 		const uids = await session.searchAll();
 		const snapshot = emptySnapshot(uidValidity);
@@ -366,11 +428,16 @@ export default class ImapMailConnector
 		for (const uid of uids) {
 			entries.push([
 				uid,
-				await docIdFor(config.accountId, folder, uidValidity, uid),
+				await docIdFor(
+					account.accountId,
+					folder,
+					uidValidity,
+					uid,
+				),
 			]);
 		}
 		const next = setSnapshotEntries(snapshot, entries);
-		await saveSnapshot(this.dataDir, folder, next);
+		await saveSnapshot(this.dataDir, namespace, next);
 		return next;
 	}
 
@@ -378,7 +445,7 @@ export default class ImapMailConnector
 		session: ImapSession,
 		folder: string,
 		uidValidity: string,
-		config: NormalizedConfig,
+		account: AccountConfig,
 		uids: readonly number[],
 	): Promise<{
 		updates: DocUpdate[];
@@ -419,13 +486,13 @@ export default class ImapMailConnector
 			const meta = wanted.get(uid);
 			if (!meta) continue;
 			const id = await docIdFor(
-				config.accountId,
+				account.accountId,
 				folder,
 				uidValidity,
 				uid,
 			);
 			const doc = await this.#buildDoc(
-				{ id, folder, uidValidity, config, meta },
+				{ id, folder, uidValidity, account, meta },
 				rawMap.get(uid),
 				headerMap.get(uid),
 			);
@@ -440,13 +507,13 @@ export default class ImapMailConnector
 			id: string;
 			folder: string;
 			uidValidity: string;
-			config: NormalizedConfig;
+			account: AccountConfig;
 			meta: MessageMeta;
 		},
 		raw?: Uint8Array,
 		header?: Uint8Array,
 	): Promise<WireDoc> {
-		const { id, folder, uidValidity, config, meta } = context;
+		const { id, folder, uidValidity, account, meta } = context;
 		const updatedAt = Number.isNaN(meta.internalDate.getTime())
 			? new Date().toISOString()
 			: meta.internalDate.toISOString();
@@ -454,7 +521,8 @@ export default class ImapMailConnector
 			uid: meta.uid,
 			uid_validity: uidValidity,
 			folder,
-			account_id: config.accountId,
+			account_id: account.accountId,
+			account_slot: account.slot,
 			size: meta.size,
 			flags: meta.flags,
 		};
@@ -465,18 +533,19 @@ export default class ImapMailConnector
 					folder,
 					uid: meta.uid,
 					uidValidity,
-					accountId: config.accountId,
+					accountId: account.accountId,
 				});
+				const rendered = renderEmail(parsed);
 				return {
 					id,
-					title: parsed.title,
-					content: parsed.content,
+					title: rendered.title,
+					content: rendered.content,
 					content_format: 'markdown',
 					doc_updated_at: updatedAt,
 					doc_type: 'mail:message',
 					metadata: asMetadata({
 						...baseMetadata,
-						...parsed.metadata,
+						...rendered.metadata,
 					}),
 				};
 			} catch (error) {
@@ -555,20 +624,20 @@ async function summariseHeader(
 			attachmentEncoding: 'base64',
 		} as never);
 		const subject = (email.subject ?? '').trim();
+		const safeSubject = sanitizeEmailSubject(subject, 'other');
 		const from = email.from?.name || email.from?.address || '';
 		const date = email.date ? new Date(email.date) : null;
 		const validDate = date && !Number.isNaN(date.getTime()) ? date : null;
 		const title = [
-			subject || '(无主题)',
+			safeSubject || '(无主题)',
 			from,
 			validDate ? formatDate(validDate) : '',
-		]
-			.filter(Boolean).join(' · ');
+		].filter(Boolean).join(' · ');
 		return {
 			title,
 			metadata: {
 				...(email.messageId ? { message_id: email.messageId } : {}),
-				...(subject ? { subject } : {}),
+				...(safeSubject ? { subject: safeSubject } : {}),
 				...(from ? { from } : {}),
 				...(validDate ? { date: validDate.toISOString() } : {}),
 			},
@@ -606,45 +675,179 @@ async function docIdFor(
 	return `mail:${hex.slice(0, 32)}`;
 }
 
-function normalizeConfig(config: ManifestConfig): NormalizedConfig {
-	const server = String(config.server ?? '').trim();
-	if (!server) {
-		throw new Error('请在配置中填写 IMAP 服务器，例如 imap.163.com:993');
-	}
-	const address = parseServer(server);
-	const username = String(config.username ?? '').trim();
-	if (!username) throw new Error('请在配置中填写邮箱账号');
-	const password = String(config.password ?? '');
-	if (!password) {
-		throw new Error(
-			'请在配置中填写授权码 / 应用专用密码（不是网页登录密码）',
-		);
-	}
-	const security = config.security === 'starttls' ? 'starttls' : 'ssl';
-	const folderList = String(config.folders ?? 'INBOX')
-		.split(/[,，;；\n]/)
-		.map((item) => item.trim())
-		.filter(Boolean);
-	const folders = folderList.length > 0 ? folderList : ['INBOX'];
+export function normalizeConfig(config: ManifestConfig): NormalizedConfig {
+	const folders = parseFolders(config.folders);
 	const sinceDays = Math.min(
 		SEARCH_DATE_BUDGET,
 		toSinceDays(config.since_days ?? 90),
 	);
 	const maxMessages = clamp(config.max_messages ?? 200, 1, 1000);
+	const verifyTls = config.verify_tls !== false;
+	const accounts: AccountConfig[] = [];
+
+	const primary = buildAccount(1, {
+		provider: config.provider,
+		username: config.username,
+		password: config.password,
+		server: config.server,
+	});
+	accounts.push(primary);
+
+	for (const slot of [2, 3] as const) {
+		const rawProvider = String(
+			(config as unknown as Record<string, unknown>)[`p${slot}_provider`] ?? '',
+		).trim();
+		const username = String(
+			(config as unknown as Record<string, unknown>)[`p${slot}_username`] ?? '',
+		).trim();
+		// 备用槽位留空即禁用，不报字段错。
+		if (!username) continue;
+		const password = String(
+			(config as unknown as Record<string, unknown>)[`p${slot}_password`] ?? '',
+		);
+		const server = String(
+			(config as unknown as Record<string, unknown>)[`p${slot}_server`] ?? '',
+		).trim();
+		if (!password) {
+			throw new Error(
+				`账号 ${slot} 已填写邮箱地址，但缺少授权码 / 应用专用密码（不是网页登录密码）`,
+			);
+		}
+		accounts.push(
+			buildAccount(slot, {
+				provider: rawProvider,
+				username,
+				password,
+				server,
+			}),
+		);
+	}
+
+	const seen = new Map<string, number>();
+	for (const account of accounts) {
+		const previous = seen.get(account.accountId);
+		if (previous) {
+			throw new Error(
+				`账号 ${account.slot} 与账号 ${previous} 是同一个邮箱（${account.accountId}），请只保留一个槽位`,
+			);
+		}
+		seen.set(account.accountId, account.slot);
+	}
+
 	return {
-		server,
-		host: address.host,
-		security,
-		username,
-		password,
-		folders: [...new Set(folders)],
+		accounts,
+		folders,
 		sinceDays,
 		maxMessages,
-		verifyTls: config.verify_tls !== false,
-		accountId: `${username}@${address.host}`,
-		// 与 manifest.json 的 version 保持一致；发布时同步修改。
-		appVersion: '0.1.0',
+		verifyTls,
+		appVersion: '0.2.0',
 	};
+}
+
+function buildAccount(
+	slot: number,
+	input: {
+		provider: unknown;
+		username: unknown;
+		password: unknown;
+		server: unknown;
+	},
+): AccountConfig {
+	const provider = normalizeProvider(input.provider);
+	if (provider === 'off') {
+		throw new Error(`账号 ${slot} 未启用`);
+	}
+	const username = String(input.username ?? '').trim();
+	const password = String(input.password ?? '');
+	if (!username) {
+		throw new Error(`账号 ${slot} 缺少邮箱账号`);
+	}
+	if (!password) {
+		throw new Error(
+			`账号 ${slot} 缺少授权码 / 应用专用密码（不是网页登录密码）`,
+		);
+	}
+	let host: string;
+	let port: number;
+	if (provider === 'custom') {
+		const server = String(input.server ?? '').trim();
+		if (!server) {
+			throw new Error(
+				`账号 ${slot} 选择了「自定义」，请在 IMAP 服务器填写 host:port`,
+			);
+		}
+		const address = parseServer(server);
+		host = address.host;
+		port = address.port;
+	} else {
+		const preset = PROVIDER_HOSTS[provider];
+		host = preset.host;
+		port = preset.port;
+	}
+	return {
+		slot,
+		provider,
+		host,
+		port,
+		security: 'ssl',
+		username,
+		password,
+		accountId: `${username}@${host}`,
+	};
+}
+
+function normalizeProvider(value: unknown): string {
+	const provider = String(value ?? '').trim().toLowerCase();
+	if (!provider) return 'custom';
+	if (provider === 'off') return 'off';
+	if (provider === 'custom') return 'custom';
+	return Object.hasOwn(PROVIDER_HOSTS, provider) ? provider : 'custom';
+}
+
+function parseFolders(value: unknown): string[] {
+	const list = String(value ?? 'INBOX')
+		.split(/[,，;；\n]/)
+		.map((item) => item.trim())
+		.filter(Boolean);
+	return list.length > 0 ? [...new Set(list)] : ['INBOX'];
+}
+
+function accountError(account: AccountConfig, error: unknown): Error {
+	const message = error instanceof Error ? error.message : String(error);
+	const prefix = `账号 ${account.slot}（${account.username}，${account.host}）`;
+	if (message.startsWith('账号 ')) {
+		return error instanceof Error ? error : new Error(message);
+	}
+	return new Error(`${prefix}：${friendlyError(account, message)}`);
+}
+
+/** 把底层错误映射成 README 的 8 类可操作文案（保留原始信息作为补充）。 */
+function friendlyError(account: AccountConfig, message: string): string {
+	if (/permission denied|网络权限|not granted/i.test(message)) {
+		return `Gety 未授予 ${account.host} 网络权限。请重新安装/更新连接器；预设邮箱使用内置白名单，自建服务器需与安装时授权的主机一致。`;
+	}
+	if (/证书|certificate|tls handshake|invalid peer/i.test(message)) {
+		return 'TLS 证书校验失败。公共邮箱请保持校验开启；仅自建测试服务器可临时关闭「校验 TLS 证书」。';
+	}
+	if (
+		/ECONNREFUSED|ConnectionRefused|连接超时|timed out|无法连接|Connection reset|ECONNRESET/i
+			.test(message)
+	) {
+		return `无法连接 ${account.host}:${account.port}。请检查地址、端口和网络；企业邮箱可能需要 VPN。`;
+	}
+	if (
+		/认证失败|登录失败|AUTHENTICATIONFAILED|invalid credentials|authorization failed/i
+			.test(message)
+	) {
+		return '认证失败：授权码不正确或已失效。163/126/QQ 请用网页端生成的授权码，不是登录密码。';
+	}
+	if (/unsafe login/i.test(message)) {
+		return '163/126 拒绝了客户端身份（Unsafe Login）：请确认使用客户端授权码，并在网页端开启 IMAP。';
+	}
+	if (/IMAP.*(未开启|disabled|not enabled)|IMAP service/i.test(message)) {
+		return '邮箱未开启 IMAP 服务。请到网页端 设置 → POP3/SMTP/IMAP（QQ：设置 → 账号）开启后重试。';
+	}
+	return message;
 }
 
 function clamp(value: unknown, min: number, max: number): number {
@@ -654,4 +857,4 @@ function clamp(value: unknown, min: number, max: number): number {
 }
 
 // 保留给测试：确认 UID 数值归一化与状态模块一致。
-export const __testing = { toUid, docIdFor };
+export const __testing = { toUid, docIdFor, normalizeConfig };

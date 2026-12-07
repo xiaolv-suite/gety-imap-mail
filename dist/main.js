@@ -23951,6 +23951,457 @@ async function parseEmail(raw, ctx = {}) {
   };
 }
 
+// src/mail/classify.ts
+var CATEGORY_LABELS = {
+  bill: "\u8D26\u5355",
+  otp: "\u9A8C\u8BC1\u7801",
+  notification: "\u901A\u77E5",
+  newsletter: "\u8BA2\u9605",
+  personal: "\u4E2A\u4EBA",
+  calendar: "\u65E5\u7A0B",
+  marketing: "\u8425\u9500",
+  other: "\u5176\u4ED6"
+};
+var BILL_SUBJECT = /账单|发票|收据|对账单|扣款|支付成功|付款成功|invoice|receipt|billing|payment|order confirmation|your order/i;
+var BILL_DOMAIN = /alipay|wechat|unionpay|bank|visa|mastercard|amazon|taobao|tmall|jd\.com|stripe|paypal/i;
+var OTP_WORD = /验证码|校验码|动态码|安全码|verification code|security code|one-time code|one time code|\botp\b/i;
+var OTP_CODE = /(?<!\d)\d{4,8}(?!\d)/;
+var CALENDAR_SUBJECT = /邀请|会议|日程|邀您参加|calendar|invitation|meeting invite|rsvp/i;
+var NOTICE_SUBJECT = /通知|提醒|预警|物流|发货|签收|预约成功|到期|异常|notification|alert|shipped|delivered|reminder|due/i;
+var NEWSLETTER_SUBJECT = /周刊|简报|日报|订阅|精选|digest|weekly|newsletter|issue\s*#?\d+/i;
+var MARKETING_SUBJECT = /促销|优惠|折扣|限时|领取|抽奖|特价|sale|promo|offer|coupon|deal|低至/i;
+var UNSUBSCRIBE = /退订|取消订阅|unsubscribe|manage preferences/i;
+var BILL_AMOUNT = /(?:[¥￥$€£]\s?[\d,]+(?:\.\d{1,2})?|(?:金额|total|amount|应付|实付)[:：]?\s*[¥￥$€£]?\s?[\d,]+(?:\.\d{1,2})?)/i;
+var ORDER_ID = /(?:订单号|订单编号|order\s*(?:#|no\.?|number)|invoice\s*(?:#|no\.?)|交易号)[:：\s#]*[A-Z0-9-]{4,}/i;
+var DUE_DATE = /(?:到期|还款日|截止|due(?:\s*date)?|payment due)[:：\s]*\d{4}[-/年]\d{1,2}[-/月]\d{1,2}/i;
+var PROMO_SOFT = /低至|起价|优惠|促销|限时|折扣|退订|unsubscribe/i;
+function textOf2(parsed) {
+  return `${parsed.metadata.subject}
+${parsed.content}`;
+}
+function linkCount(text) {
+  return (text.match(/https?:\/\//gi) ?? []).length;
+}
+function hasIcs(metadata) {
+  return metadata.attachments.some((item) => item.mime.toLowerCase() === "text/calendar" || /\.ics$/i.test(item.filename));
+}
+function classifyEmail(parsed) {
+  const metadata = parsed.metadata;
+  const subject = metadata.subject ?? "";
+  const text = textOf2(parsed);
+  const from = `${metadata.from?.address ?? ""} ${metadata.from?.name ?? ""}`;
+  const links = linkCount(text);
+  const scores = {
+    bill: 0,
+    otp: 0,
+    notification: 0,
+    newsletter: 0,
+    personal: 0,
+    calendar: 0,
+    marketing: 0,
+    other: 10
+  };
+  const reasons = [];
+  const add2 = (category2, points, reason) => {
+    scores[category2] += points;
+    reasons.push(`${CATEGORY_LABELS[category2]}+${points}:${reason}`);
+  };
+  if (OTP_WORD.test(text) && OTP_CODE.test(text)) {
+    add2("otp", 70, "\u9A8C\u8BC1\u7801\u5173\u952E\u8BCD+4-8\u4F4D\u6570\u5B57");
+    if (text.length < 800) add2("otp", 15, "\u77ED\u6587\u672C");
+  }
+  if (BILL_SUBJECT.test(subject)) add2("bill", 60, "\u8D26\u5355\u4E3B\u9898");
+  if (BILL_DOMAIN.test(from)) add2("bill", 25, "\u652F\u4ED8/\u94F6\u884C/\u7535\u5546\u57DF");
+  if (BILL_AMOUNT.test(text)) add2("bill", 15, "\u91D1\u989D");
+  if (ORDER_ID.test(text)) add2("bill", 15, "\u8BA2\u5355\u53F7");
+  if (DUE_DATE.test(text)) add2("bill", 15, "\u5230\u671F/\u8FD8\u6B3E\u65E5");
+  if (PROMO_SOFT.test(text) && !ORDER_ID.test(text)) {
+    add2("bill", -30, "\u4FC3\u9500\u8BED\u5883\u4E14\u65E0\u8BA2\u5355\u53F7");
+  }
+  if (hasIcs(metadata)) add2("calendar", 70, "ICS \u9644\u4EF6");
+  if (CALENDAR_SUBJECT.test(subject)) add2("calendar", 50, "\u65E5\u7A0B/\u9080\u8BF7\u4E3B\u9898");
+  if (/(?:时间|地点|组织者|参加者|time|location|organizer|attendees?)[:：]/i.test(text)) {
+    add2("calendar", 15, "\u65F6\u95F4/\u5730\u70B9/\u7EC4\u7EC7\u8005\u5B57\u6BB5");
+  }
+  if (NOTICE_SUBJECT.test(subject)) add2("notification", 55, "\u901A\u77E5\u4E3B\u9898");
+  if (/no-?reply|notice|system|service/i.test(from)) {
+    add2("notification", 15, "\u7CFB\u7EDF/\u901A\u77E5\u53D1\u4EF6\u57DF");
+  }
+  if (BILL_DOMAIN.test(from)) add2("notification", 15, "\u94F6\u884C/\u670D\u52A1\u57DF");
+  if (/(?:单号|tracking|预计|deadline|截止|到期)[:：]?\s*[A-Z0-9-]{4,}/i.test(text)) {
+    add2("notification", 15, "\u5355\u53F7/\u622A\u6B62");
+  }
+  if (NOTICE_SUBJECT.test(subject) && /\d{4}[-/年]\d{1,2}[-/月]\d{1,2}/.test(text)) {
+    add2("notification", 15, "\u901A\u77E5\u542B\u660E\u786E\u65E5\u671F");
+  }
+  if (UNSUBSCRIBE.test(text) && MARKETING_SUBJECT.test(subject)) {
+    add2("notification", -20, "\u8425\u9500\u9000\u8BA2\u8BED\u5883");
+  }
+  if (NEWSLETTER_SUBJECT.test(subject)) add2("newsletter", 50, "\u5468\u520A/\u8BA2\u9605\u4E3B\u9898");
+  if (UNSUBSCRIBE.test(text)) add2("newsletter", 25, "\u9000\u8BA2/\u53D6\u6D88\u8BA2\u9605");
+  if (/issue\s*#?\d+/i.test(text)) add2("newsletter", 15, "Issue \u7F16\u53F7");
+  if (links >= 8) add2("newsletter", 15, "\u591A\u94FE\u63A5");
+  if (links >= 20) add2("newsletter", 10, "\u5927\u91CF\u94FE\u63A5");
+  if (MARKETING_SUBJECT.test(subject)) add2("marketing", 55, "\u4FC3\u9500\u4E3B\u9898");
+  if (UNSUBSCRIBE.test(text)) add2("marketing", 10, "\u9000\u8BA2\u5165\u53E3");
+  if (links >= 5) add2("marketing", 10, "CTA \u94FE\u63A5");
+  if (links >= 20) add2("marketing", 10, "\u56FE\u7247/\u5546\u54C1\u5217\u8868");
+  add2("personal", 45, "\u9ED8\u8BA4\u4E2A\u4EBA/\u5DE5\u4F5C");
+  if (metadata.to.length > 0) add2("personal", 10, "\u76F4\u63A5\u6536\u4EF6\u4EBA");
+  if (!UNSUBSCRIBE.test(text)) add2("personal", 10, "\u65E0\u9000\u8BA2\u5934/\u6587\u6848");
+  if (metadata.in_reply_to) add2("personal", 20, "\u56DE\u590D\u7EBF\u7A0B");
+  if ((metadata.references ?? []).length > 0) add2("personal", 5, "References");
+  const candidates = Object.entries(scores).filter(([category2]) => category2 !== "other").map(([category2, score]) => ({
+    category: category2,
+    score
+  })).sort((a, b) => b.score - a.score);
+  if (scores.otp >= 60) {
+    return {
+      category: "otp",
+      confidence: "high",
+      score: scores.otp,
+      candidates,
+      reasons
+    };
+  }
+  const top = candidates[0];
+  const second = candidates[1];
+  const high = top.score >= 60 && (!second || top.score - second.score >= 20);
+  const category = high ? top.category : "other";
+  return {
+    category,
+    confidence: high ? "high" : "low",
+    score: top.score,
+    candidates,
+    reasons
+  };
+}
+
+// src/mail/templates/redact.ts
+var OTP_CONTEXT = /((?:验证码|校验码|动态码|安全码|verification\s*code|security\s*code|one[-\s]?time\s*code|\botp\b|code)[^0-9\n\[\]]{0,16})(\d{4,8})(?!\d)/gi;
+var CARDISH = /(?<!\d)(?:\d[ -]?){13,19}(?!\d)/g;
+var ID_NUMBER = /(?<!\d)\d{17}[\dXx](?!\d)/g;
+var PASSWORD = /(密码|password|passcode|\bPIN\b|口令)([^:：\n]{0,8})[:：]\s*(\S{2,})/gi;
+var ACCOUNT = /(账号|账户|account|卡号)([^0-9]{0,8})(\d{8,20})(?!\d)/gi;
+function luhn(digits) {
+  let sum = 0;
+  let double = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let value = Number(digits[i]);
+    if (double) {
+      value *= 2;
+      if (value > 9) value -= 9;
+    }
+    sum += value;
+    double = !double;
+  }
+  return sum % 10 === 0;
+}
+function maskLast4(digits) {
+  return `**** **** **** ${digits.slice(-4)}`;
+}
+function redactSensitive(text) {
+  const redactions = /* @__PURE__ */ new Set();
+  let value = String(text ?? "");
+  value = value.replace(OTP_CONTEXT, (_match, prefix) => {
+    redactions.add("otp");
+    return `${prefix}[\u9A8C\u8BC1\u7801\u5DF2\u9690\u85CF]`;
+  });
+  value = value.replace(ID_NUMBER, () => {
+    redactions.add("id");
+    return "[\u8BC1\u4EF6\u53F7\u5DF2\u9690\u85CF]";
+  });
+  value = value.replace(CARDISH, (match, offset) => {
+    const digits = match.replace(/[ -]/g, "");
+    const nearCard = /卡|card|银行卡|信用卡/i.test(value.slice(Math.max(0, offset - 24), offset));
+    if (digits.length >= 13 && digits.length <= 19 && (luhn(digits) || nearCard)) {
+      redactions.add("card");
+      return maskLast4(digits);
+    }
+    return match;
+  });
+  value = value.replace(ACCOUNT, (_match, prefix, gap, digits) => {
+    redactions.add("account");
+    return `${prefix}${gap}****${digits.slice(-4)}`;
+  });
+  value = value.replace(PASSWORD, (_match, prefix, gap) => {
+    redactions.add("password");
+    return `${prefix}${gap}\uFF1A[\u5DF2\u9690\u85CF]`;
+  });
+  return {
+    text: value,
+    redactions: [
+      ...redactions
+    ]
+  };
+}
+function hideOtpDigits(text) {
+  return String(text ?? "").replace(/(?<![\d/.\-])\d{4,8}(?![\d/.\-年月日])/g, "[\u9A8C\u8BC1\u7801\u5DF2\u9690\u85CF]");
+}
+
+// src/mail/templates/index.ts
+var DATE_ONLY = /^\d{4}-\d{2}-\d{2}/;
+function dateOf(parsed) {
+  const value = parsed.metadata.date ?? "";
+  return DATE_ONLY.test(value) ? value.slice(0, 10) : "\u672A\u77E5\u65E5\u671F";
+}
+function sourceOf(parsed) {
+  const from = parsed.metadata.from;
+  return (from?.name || from?.address || "\u672A\u77E5\u53D1\u4EF6\u4EBA").trim().slice(0, 60) || "\u672A\u77E5\u53D1\u4EF6\u4EBA";
+}
+function domainOf(parsed) {
+  const address = parsed.metadata.from?.address ?? "";
+  const domain = address.split("@")[1] ?? "";
+  return domain.replace(/^mail\./i, "");
+}
+function clamp(text, max) {
+  const value = String(text ?? "").replace(/\s+/g, " ").trim();
+  return value.length > max ? `${value.slice(0, max).trimEnd()}\u2026` : value;
+}
+function summary(text, max) {
+  const redacted = redactSensitive(text).text.trim();
+  if (!redacted) return "";
+  const clipped = redacted.slice(0, max).trimEnd();
+  return clipped + (redacted.length > max ? "\u2026" : "");
+}
+function field(label, value) {
+  return value && value.trim() ? `- ${label}\uFF1A${value.trim()}` : null;
+}
+function compose(kind, source, fields, body) {
+  const lines = [
+    `> ${kind} \xB7 ${source}`,
+    ...fields.filter(Boolean)
+  ];
+  if (body) lines.push("", "## \u6458\u8981", body);
+  return lines.join("\n").trim();
+}
+function pickAmount(text) {
+  const match = text.match(/(?:[¥￥$€£]\s?[\d,]+(?:\.\d{1,2})?|(?:金额|total|amount|应付|实付)[:：]?\s*[¥￥$€£]?\s?[\d,]+(?:\.\d{1,2})?)/i);
+  return match?.[0].replace(/^(?:金额|total|amount|应付|实付)[:：]?\s*/i, "").trim();
+}
+function pickOrder(text) {
+  const match = text.match(/(?:订单号|订单编号|order\s*(?:#|no\.?|number)|invoice\s*(?:#|no\.?)|交易号)[:：\s#]*([A-Z0-9-]{4,})/i);
+  return match?.[1];
+}
+function pickDue(text) {
+  const match = text.match(/(?:到期|还款日|截止|due(?:\s*date)?)[:：\s]*(\d{4}[-/年]\d{1,2}[-/月]\d{1,2})/i);
+  return match?.[1]?.replace(/年|月/g, "-").replace(/日/g, "");
+}
+function pickCardLast4(text) {
+  const match = text.match(/(?:\*{4}[ -]?){3}\s?(\d{4})|(?:尾号|ending(?:\s*in)?|last\s*4)[^0-9]{0,8}(\d{4})/i);
+  return match?.[1] ?? match?.[2];
+}
+function pickDateLike(text) {
+  const match = text.match(/(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}(?:\s*\d{1,2}[:：]\d{2})?)/);
+  return match?.[1];
+}
+function linkList(text, max = 5) {
+  const urls = [
+    ...text.matchAll(/https?:\/\/[^\s)<>\]]+/gi)
+  ].map((m) => m[0].replace(/[.,;，。；]+$/, ""));
+  const cleaned = [];
+  for (const raw of urls) {
+    try {
+      const url = new URL(raw);
+      for (const key2 of [
+        ...url.searchParams.keys()
+      ]) {
+        if (/^(utm_|fbclid|gclid|mc_eid|ref|source)/i.test(key2)) {
+          url.searchParams.delete(key2);
+        }
+      }
+      const value = url.toString();
+      if (!cleaned.includes(value) && !/\.(png|jpe?g|gif|webp)(\?|$)/i.test(value)) {
+        cleaned.push(value);
+      }
+    } catch {
+    }
+    if (cleaned.length >= max) break;
+  }
+  return cleaned;
+}
+function renderBill(parsed) {
+  const text = `${parsed.metadata.subject}
+${parsed.content}`;
+  const merchant = sourceOf(parsed);
+  const amount = pickAmount(text);
+  const order = pickOrder(text);
+  const due = pickDue(text);
+  const card = pickCardLast4(text);
+  const title = [
+    "\u8D26\u5355",
+    merchant,
+    amount,
+    dateOf(parsed)
+  ].filter(Boolean).join(" \xB7 ").slice(0, 120);
+  const fields = [
+    field("\u5546\u6237/\u6765\u6E90", merchant),
+    field("\u91D1\u989D", amount),
+    field("\u8BA2\u5355\u53F7", order),
+    field("\u5230\u671F/\u8FD8\u6B3E\u65E5", due),
+    field("\u5361\u53F7", card ? `**** **** **** ${card}` : void 0)
+  ];
+  return {
+    title,
+    content: compose("\u8D26\u5355/\u6536\u636E", merchant, fields, summary(text, 500))
+  };
+}
+function renderOtp(parsed) {
+  const source = sourceOf(parsed);
+  const text = hideOtpDigits(`${parsed.metadata.subject}
+${parsed.content}`);
+  const purpose = /支付|payment|pay/i.test(text) ? "\u652F\u4ED8" : /注册|sign\s*up|register/i.test(text) ? "\u6CE8\u518C" : /重置|reset/i.test(text) ? "\u91CD\u7F6E\u5BC6\u7801" : "\u767B\u5F55/\u8EAB\u4EFD\u9A8C\u8BC1";
+  const validity = text.match(/(\d{1,3})\s*(分钟|秒|小时|minutes?|mins?|seconds?)/i);
+  const fields = [
+    field("\u7528\u9014", purpose),
+    field("\u6709\u6548\u671F", validity ? `${validity[1]} ${validity[2]}` : void 0),
+    "\u539F\u6587\u63D0\u793A\uFF1A\u9A8C\u8BC1\u7801\u5DF2\u9690\u85CF\uFF0C\u8BF7\u5728\u539F\u90AE\u4EF6\u4E2D\u67E5\u770B"
+  ];
+  return {
+    title: `\u9A8C\u8BC1\u7801 \xB7 ${source} \xB7 ${dateOf(parsed)}`.slice(0, 120),
+    content: compose("\u9A8C\u8BC1\u7801\u90AE\u4EF6", source, fields, summary(text, 300))
+  };
+}
+function renderNotification(parsed) {
+  const text = redactSensitive(`${parsed.metadata.subject}
+${parsed.content}`).text;
+  const source = sourceOf(parsed);
+  const action = clamp(redactSensitive(parsed.metadata.subject).text || "\u901A\u77E5", 60);
+  const deadline = pickDateLike(text);
+  const tracking = text.match(/(?:单号|tracking(?:\s*(?:#|no\.?))?)[:：\s]*([A-Z0-9-]{4,})/i)?.[1];
+  const fields = [
+    field("\u4E8B\u9879", action),
+    field("\u9700\u8981\u505A\u4EC0\u4E48", /无需|不需要|no action/i.test(text) ? "\u65E0\u9700\u64CD\u4F5C" : void 0),
+    field("\u622A\u6B62/\u65F6\u95F4", deadline),
+    field("\u5355\u53F7/\u5BF9\u8C61", tracking)
+  ];
+  return {
+    title: `\u901A\u77E5 \xB7 ${source} \xB7 ${action} \xB7 ${dateOf(parsed)}`.slice(0, 120),
+    content: compose("\u901A\u77E5", source, fields, summary(text, 500))
+  };
+}
+function digestText(text) {
+  return text.split("\n").filter((line) => !/退订|取消订阅|unsubscribe|manage preferences/i.test(line) && !/https?:\/\//i.test(line)).join("\n");
+}
+function renderNewsletter(parsed) {
+  const text = redactSensitive(`${parsed.metadata.subject}
+${parsed.content}`).text;
+  const source = sourceOf(parsed);
+  const safeSubject = redactSensitive(parsed.metadata.subject).text;
+  const issue = text.match(/issue\s*#?\s*(\d+)/i)?.[1];
+  const links = linkList(text, 5);
+  const fields = [
+    field("\u672C\u671F", issue ? `Issue #${issue}` : safeSubject),
+    field("\u4E3B\u9898", clamp(safeSubject, 80))
+  ];
+  const linkLines = links.length ? [
+    "## \u94FE\u63A5",
+    ...links.map((url) => `- ${url}`)
+  ] : [];
+  return {
+    title: `\u8BA2\u9605 \xB7 ${clamp(safeSubject || source, 70)} \xB7 ${dateOf(parsed)}`.slice(0, 120),
+    content: [
+      compose("Newsletter", source, fields, summary(digestText(text), 500)),
+      ...linkLines
+    ].filter(Boolean).join("\n\n")
+  };
+}
+function renderMarketing(parsed) {
+  const text = redactSensitive(`${parsed.metadata.subject}
+${parsed.content}`).text;
+  const brand = sourceOf(parsed) || domainOf(parsed);
+  const links = linkList(text, 1);
+  const fields = [
+    field("\u4F18\u60E0/\u4E3B\u9898", clamp(redactSensitive(parsed.metadata.subject).text, 80)),
+    field("\u6709\u6548\u671F", pickDateLike(text)),
+    field("\u4E3B\u94FE\u63A5", links[0])
+  ];
+  return {
+    title: `\u63A8\u5E7F \xB7 ${brand} \xB7 ${dateOf(parsed)}`.slice(0, 120),
+    content: compose("\u8425\u9500\u90AE\u4EF6", brand, fields, summary(text, 200))
+  };
+}
+function renderCalendar(parsed) {
+  const text = redactSensitive(`${parsed.metadata.subject}
+${parsed.content}`).text;
+  const source = sourceOf(parsed);
+  const start = text.match(/(\d{4}[-/]\d{1,2}[-/]\d{1,2})(?:\s*(\d{1,2}[:：]\d{2}))?/);
+  const location = text.match(/地点|location[:：]\s*([^\n]{1,80})/i)?.[1];
+  const organizer = text.match(/组织者|organizer[:：]\s*([^\n]{1,60})/i)?.[1];
+  const fields = [
+    field("\u65F6\u95F4", start ? `${start[1].replace(/\//g, "-")}${start[2] ? ` ${start[2]}` : ""}` : void 0),
+    field("\u5730\u70B9", location),
+    field("\u7EC4\u7EC7\u8005", organizer),
+    field("\u9644\u4EF6", parsed.metadata.attachments.map((a) => a.filename).join("\u3001"))
+  ];
+  return {
+    title: `\u65E5\u7A0B \xB7 ${clamp(redactSensitive(parsed.metadata.subject).text || source, 60)} \xB7 ${start?.[1] ?? dateOf(parsed)}`.slice(0, 120),
+    content: compose("\u65E5\u7A0B\u9080\u8BF7", source, fields, summary(text, 400))
+  };
+}
+function renderPersonal(parsed) {
+  const source = sourceOf(parsed);
+  const text = redactSensitive(parsed.content).text;
+  const fields = [
+    field("\u53D1\u4EF6\u4EBA", source),
+    field("\u6536\u4EF6\u4EBA", parsed.metadata.to.map((item) => item.name || item.address).join("\u3001")),
+    field("\u65F6\u95F4", dateOf(parsed)),
+    field("\u7EBF\u7A0B", parsed.metadata.in_reply_to ? "\u56DE\u590D" : void 0)
+  ];
+  return {
+    title: parsed.title.slice(0, 120),
+    content: compose("\u5F80\u6765", source, fields, summary(text, 800))
+  };
+}
+function renderGeneric(parsed) {
+  const source = sourceOf(parsed);
+  const text = redactSensitive(parsed.content).text;
+  const fields = [
+    field("\u53D1\u4EF6\u4EBA", source),
+    field("\u4E3B\u9898", redactSensitive(parsed.metadata.subject).text || "(\u65E0\u4E3B\u9898)"),
+    field("\u9644\u4EF6", parsed.metadata.attachments.length ? parsed.metadata.attachments.map((a) => a.filename).join("\u3001") : void 0)
+  ];
+  return {
+    title: parsed.title.slice(0, 120),
+    content: compose("\u90AE\u4EF6", source, fields, summary(text, 600))
+  };
+}
+var RENDERERS = {
+  bill: renderBill,
+  otp: renderOtp,
+  notification: renderNotification,
+  newsletter: renderNewsletter,
+  personal: renderPersonal,
+  calendar: renderCalendar,
+  marketing: renderMarketing,
+  other: renderGeneric
+};
+function renderTemplate(category, parsed) {
+  return (RENDERERS[category] ?? renderGeneric)(parsed);
+}
+function sanitizeEmailSubject(subject, category) {
+  if (category === "otp") return "\u9A8C\u8BC1\u7801\u90AE\u4EF6";
+  return redactSensitive(subject).text.trim();
+}
+function sanitizeEmailTitle(title, category) {
+  const safe = category === "otp" ? hideOtpDigits(title) : redactSensitive(title).text;
+  return safe.trim().slice(0, 120);
+}
+function renderEmail(parsed) {
+  const classification = classifyEmail(parsed);
+  const rendered = renderTemplate(classification.category, parsed);
+  return {
+    ...rendered,
+    title: sanitizeEmailTitle(rendered.title, classification.category),
+    metadata: {
+      ...parsed.metadata,
+      subject: sanitizeEmailSubject(parsed.metadata.subject, classification.category),
+      category: classification.category,
+      category_confidence: classification.confidence
+    }
+  };
+}
+
 // src/imap/uid-snapshot.ts
 var SNAPSHOT_HEADER = "# uidvalidity";
 function emptySnapshot(uidValidity = "") {
@@ -24123,91 +24574,128 @@ var DELETE_BATCH = 100;
 var MASS_DELETE_RATIO = 0.3;
 var MASS_DELETE_MIN = 50;
 var SEARCH_DATE_BUDGET = 3650;
+var PROVIDER_HOSTS = {
+  "163": {
+    host: "imap.163.com",
+    port: 993
+  },
+  "126": {
+    host: "imap.126.com",
+    port: 993
+  },
+  qq: {
+    host: "imap.qq.com",
+    port: 993
+  },
+  gmail: {
+    host: "imap.gmail.com",
+    port: 993
+  },
+  icloud: {
+    host: "imap.mail.me.com",
+    port: 993
+  },
+  fastmail: {
+    host: "imap.fastmail.com",
+    port: 993
+  }
+};
 var ImapMailConnector = class extends Connector {
   async *poll() {
     const config = normalizeConfig(this.config);
     const state = normalizeState(this.lastState);
-    const budget = {
-      remaining: config.maxMessages
-    };
     const signal = this.signal;
-    signal.throwIfAborted();
-    const session = await ImapSession.open({
-      server: config.server,
-      security: config.security,
-      verifyTls: config.verifyTls,
-      username: config.username,
-      password: config.password,
-      appVersion: config.appVersion,
-      signal
-    });
-    try {
-      const folders = await session.list();
-      for (const requested of config.folders) {
-        signal.throwIfAborted();
-        const folder = resolveFolder(requested, folders);
-        if (!folder) {
-          throw new Error(`\u627E\u4E0D\u5230\u6587\u4EF6\u5939 "${requested}"\u3002\u670D\u52A1\u5668\u4E0A\u7684\u6587\u4EF6\u5939\uFF1A${folders.map((item) => item.decoded).join("\u3001") || "(\u65E0)"}`);
-        }
-        console.info(`IMAP: syncing ${folder.decoded}`);
-        yield* this.#syncFolder({
-          session,
-          state,
-          config,
-          budget,
+    for (const account of config.accounts) {
+      signal.throwIfAborted();
+      let session;
+      try {
+        session = await ImapSession.open({
+          server: `${account.host}:${account.port}`,
+          security: account.security,
+          verifyTls: config.verifyTls,
+          username: account.username,
+          password: account.password,
+          appVersion: config.appVersion,
           signal
-        }, folder);
+        });
+      } catch (error) {
+        throw accountError(account, error);
       }
-    } finally {
-      await session.close();
+      try {
+        const folders = await session.list();
+        const budget = {
+          remaining: config.maxMessages
+        };
+        for (const requested of config.folders) {
+          signal.throwIfAborted();
+          const folder = resolveFolder(requested, folders);
+          if (!folder) {
+            throw new Error(`\u627E\u4E0D\u5230\u6587\u4EF6\u5939 "${requested}"\u3002\u670D\u52A1\u5668\u4E0A\u7684\u6587\u4EF6\u5939\uFF1A${folders.map((item) => item.decoded).join("\u3001") || "(\u65E0)"}`);
+          }
+          const namespace = account.slot === 1 ? folder.wire : `${account.accountId}#${account.slot}#${folder.wire}`;
+          console.info(`IMAP: \u8D26\u53F7 ${account.slot} (${account.username}) syncing ${folder.decoded}`);
+          yield* this.#syncFolder({
+            session,
+            state,
+            account,
+            config,
+            budget,
+            signal
+          }, folder, namespace);
+        }
+      } catch (error) {
+        throw accountError(account, error);
+      } finally {
+        await session.close();
+      }
     }
-    console.info(`IMAP: poll done, state ${estimateStateBytes(state)} bytes`);
+    console.info(`IMAP: poll done, ${config.accounts.length} account(s), state ${estimateStateBytes(state)} bytes`);
     yield {
       updates: [],
       state
     };
   }
-  async *#syncFolder(context, folder) {
-    const { session, state, config, budget, signal } = context;
+  async *#syncFolder(context, folder, namespace) {
+    const { session, state, account, config, budget, signal } = context;
     const wire = folder.wire;
-    const key2 = folderKey(wire);
+    const key2 = folderKey(namespace);
     const status = await session.examine(wire);
     const validity = status.uidValidity;
-    const snapshot = await loadSnapshot(this.dataDir, wire);
-    let folderState = getFolderState(state, wire);
+    const snapshot = await loadSnapshot(this.dataDir, namespace);
+    let folderState = getFolderState(state, namespace);
     let snapshotState = snapshot.status === "ok" ? snapshot.snapshot : null;
     const validityChanged = folderState != null && folderState.uidValidity !== validity;
     const uidNextRolledBack = folderState != null && needsUidNextReset(folderState, status.uidNext);
     if (validityChanged || uidNextRolledBack) {
       const known = snapshotState?.entries ?? /* @__PURE__ */ new Map();
       if (!snapshotState || known.size === 0) {
-        console.info(`IMAP: ${folder.decoded} UIDVALIDITY \u53D8\u5316\u4F46\u672C\u5730 UID \u5FEB\u7167\u7F3A\u5931/\u4E3A\u7A7A\uFF0C\u65E7\u6587\u6863\u672A\u80FD\u5220\u9664\uFF1B\u91CD\u5EFA\u540E\u53EF\u80FD\u6709\u6B8B\u7559\uFF0C\u53EF\u5728 Gety \u91CC\u6267\u884C\u300C\u91CD\u5EFA\u7D22\u5F15\u300D`);
+        console.info(`IMAP: \u8D26\u53F7 ${account.slot} ${folder.decoded} UIDVALIDITY \u53D8\u5316\u4F46\u672C\u5730 UID \u5FEB\u7167\u7F3A\u5931/\u4E3A\u7A7A\uFF0C\u65E7\u6587\u6863\u672A\u80FD\u5220\u9664\uFF1B\u91CD\u5EFA\u540E\u53EF\u80FD\u6709\u6B8B\u7559\uFF0C\u53EF\u5728 Gety \u91CC\u6267\u884C\u300C\u91CD\u5EFA\u7D22\u5F15\u300D`);
       }
       yield* this.#deleteBatches(docIdsForUids({
         uidValidity: folderState?.uidValidity ?? "",
         entries: known
       }, known.keys()));
-      snapshotState = await resetSnapshot(this.dataDir, wire, validity);
+      snapshotState = await resetSnapshot(this.dataDir, namespace, validity);
       folderState = createFolderState(validity, status.uidNext, config.sinceDays);
       state.folders[key2] = folderState;
-      console.info(`IMAP: ${folder.decoded} uidvalidity -> ${validity}, rebuilt`);
+      console.info(`IMAP: \u8D26\u53F7 ${account.slot} ${folder.decoded} uidvalidity -> ${validity}, rebuilt`);
     } else if (!folderState) {
       if (snapshotState && snapshotState.uidValidity !== validity) {
-        snapshotState = await resetSnapshot(this.dataDir, wire, validity);
+        snapshotState = await resetSnapshot(this.dataDir, namespace, validity);
       } else if (!snapshotState) {
-        snapshotState = await resetSnapshot(this.dataDir, wire, validity);
+        snapshotState = await resetSnapshot(this.dataDir, namespace, validity);
       }
       folderState = createFolderState(validity, status.uidNext, config.sinceDays);
       state.folders[key2] = folderState;
-      console.info(`IMAP: ${folder.decoded} first sync from UID ${folderState.lastUid}`);
-    } else if (needsUidValidityReset(state, wire, validity)) {
-      snapshotState = await resetSnapshot(this.dataDir, wire, validity);
+      console.info(`IMAP: \u8D26\u53F7 ${account.slot} ${folder.decoded} first sync from UID ${folderState.lastUid}`);
+    } else if (needsUidValidityReset(state, namespace, validity)) {
+      snapshotState = await resetSnapshot(this.dataDir, namespace, validity);
       folderState = createFolderState(validity, status.uidNext, config.sinceDays);
       state.folders[key2] = folderState;
     }
     if (!snapshotState) {
-      console.info(`IMAP: ${folder.decoded} snapshot ${snapshot.status}, rebuilding`);
-      snapshotState = await this.#rebuildSnapshot(session, wire, validity, config);
+      console.info(`IMAP: \u8D26\u53F7 ${account.slot} ${folder.decoded} snapshot ${snapshot.status}, rebuilding`);
+      snapshotState = await this.#rebuildSnapshot(session, namespace, validity, account, wire);
     }
     const incremental = filterNewUids(await session.searchUidFrom(folderState.lastUid + 1), folderState.lastUid);
     const batchSize = Math.max(1, context.session.profile.fetchBatch);
@@ -24217,16 +24705,16 @@ var ImapMailConnector = class extends Connector {
       const batch = incremental.slice(incrementalIndex, incrementalIndex + take);
       incrementalIndex += batch.length;
       signal.throwIfAborted();
-      const built = await this.#fetchAndBuild(session, wire, validity, config, batch);
+      const built = await this.#fetchAndBuild(session, wire, validity, account, batch);
       if (built.updates.length > 0) yield {
         updates: built.updates
       };
       folderState = advanceIncremental(folderState, batch);
       state.folders[key2] = folderState;
       snapshotState = setSnapshotEntries(snapshotState, built.entries);
-      await saveSnapshot(this.dataDir, wire, snapshotState);
+      await saveSnapshot(this.dataDir, namespace, snapshotState);
       budget.remaining -= batch.length;
-      console.info(`IMAP: ${folder.decoded} new ${batch.length} (${built.missing.length} missing), remaining budget ${budget.remaining}`);
+      console.info(`IMAP: \u8D26\u53F7 ${account.slot} ${folder.decoded} new ${batch.length} (${built.missing.length} missing), remaining budget ${budget.remaining}`);
     }
     if (folderState.backfill?.active && budget.remaining > 0) {
       const candidates = filterBackfillUids(await session.searchSince(folderState.backfill.sinceDays), folderState.backfill.beforeUid);
@@ -24236,7 +24724,7 @@ var ImapMailConnector = class extends Connector {
         const batch = candidates.slice(backfillIndex, backfillIndex + take);
         backfillIndex += batch.length;
         signal.throwIfAborted();
-        const built = await this.#fetchAndBuild(session, wire, validity, config, batch);
+        const built = await this.#fetchAndBuild(session, wire, validity, account, batch);
         if (built.updates.length > 0) {
           yield {
             updates: built.updates
@@ -24245,9 +24733,9 @@ var ImapMailConnector = class extends Connector {
         folderState = advanceBackfill(folderState, batch);
         state.folders[key2] = folderState;
         snapshotState = setSnapshotEntries(snapshotState, built.entries);
-        await saveSnapshot(this.dataDir, wire, snapshotState);
+        await saveSnapshot(this.dataDir, namespace, snapshotState);
         budget.remaining -= batch.length;
-        console.info(`IMAP: ${folder.decoded} backfill ${batch.length} (${built.missing.length} missing), remaining budget ${budget.remaining}`);
+        console.info(`IMAP: \u8D26\u53F7 ${account.slot} ${folder.decoded} backfill ${batch.length} (${built.missing.length} missing), remaining budget ${budget.remaining}`);
       }
       if (folderState.backfill?.active && backfillIndex >= candidates.length) {
         folderState = finishBackfill(folderState);
@@ -24263,16 +24751,16 @@ var ImapMailConnector = class extends Connector {
       const threshold = Math.max(MASS_DELETE_MIN, Math.floor(snapshotState.entries.size * MASS_DELETE_RATIO));
       if (removed.length >= threshold && removed.length > 0) {
         yield* this.#deleteBatches(docIdsForUids(snapshotState, snapshotState.entries.keys()));
-        snapshotState = await resetSnapshot(this.dataDir, wire, validity);
+        snapshotState = await resetSnapshot(this.dataDir, namespace, validity);
         folderState = createFolderState(validity, status.uidNext, config.sinceDays);
         state.folders[key2] = folderState;
-        console.info(`IMAP: ${folder.decoded} ${removed.length} uids vanished, treated as rebuild`);
+        console.info(`IMAP: \u8D26\u53F7 ${account.slot} ${folder.decoded} ${removed.length} uids vanished, treated as rebuild`);
       } else {
         if (removed.length > 0) {
           yield* this.#deleteBatches(docIdsForUids(snapshotState, removed));
           snapshotState = removeSnapshotEntries(snapshotState, removed);
-          await saveSnapshot(this.dataDir, wire, snapshotState);
-          console.info(`IMAP: ${folder.decoded} deleted ${removed.length}`);
+          await saveSnapshot(this.dataDir, namespace, snapshotState);
+          console.info(`IMAP: \u8D26\u53F7 ${account.slot} ${folder.decoded} deleted ${removed.length}`);
         }
         folderState = completeFullScan(folderState);
         state.folders[key2] = folderState;
@@ -24288,21 +24776,21 @@ var ImapMailConnector = class extends Connector {
       };
     }
   }
-  async #rebuildSnapshot(session, folder, uidValidity, config) {
+  async #rebuildSnapshot(session, namespace, uidValidity, account, folder) {
     const uids = await session.searchAll();
     const snapshot = emptySnapshot(uidValidity);
     const entries2 = [];
     for (const uid of uids) {
       entries2.push([
         uid,
-        await docIdFor(config.accountId, folder, uidValidity, uid)
+        await docIdFor(account.accountId, folder, uidValidity, uid)
       ]);
     }
     const next = setSnapshotEntries(snapshot, entries2);
-    await saveSnapshot(this.dataDir, folder, next);
+    await saveSnapshot(this.dataDir, namespace, next);
     return next;
   }
-  async #fetchAndBuild(session, folder, uidValidity, config, uids) {
+  async #fetchAndBuild(session, folder, uidValidity, account, uids) {
     const metas = await session.fetchMeta(uids);
     const wanted = new Map(metas.map((meta) => [
       meta.uid,
@@ -24329,12 +24817,12 @@ var ImapMailConnector = class extends Connector {
     for (const uid of uids) {
       const meta = wanted.get(uid);
       if (!meta) continue;
-      const id = await docIdFor(config.accountId, folder, uidValidity, uid);
+      const id = await docIdFor(account.accountId, folder, uidValidity, uid);
       const doc = await this.#buildDoc({
         id,
         folder,
         uidValidity,
-        config,
+        account,
         meta
       }, rawMap.get(uid), headerMap.get(uid));
       updates.push(upsert(doc));
@@ -24350,13 +24838,14 @@ var ImapMailConnector = class extends Connector {
     };
   }
   async #buildDoc(context, raw, header) {
-    const { id, folder, uidValidity, config, meta } = context;
+    const { id, folder, uidValidity, account, meta } = context;
     const updatedAt = Number.isNaN(meta.internalDate.getTime()) ? (/* @__PURE__ */ new Date()).toISOString() : meta.internalDate.toISOString();
     const baseMetadata = {
       uid: meta.uid,
       uid_validity: uidValidity,
       folder,
-      account_id: config.accountId,
+      account_id: account.accountId,
+      account_slot: account.slot,
       size: meta.size,
       flags: meta.flags
     };
@@ -24366,18 +24855,19 @@ var ImapMailConnector = class extends Connector {
           folder,
           uid: meta.uid,
           uidValidity,
-          accountId: config.accountId
+          accountId: account.accountId
         });
+        const rendered = renderEmail(parsed);
         return {
           id,
-          title: parsed.title,
-          content: parsed.content,
+          title: rendered.title,
+          content: rendered.content,
           content_format: "markdown",
           doc_updated_at: updatedAt,
           doc_type: "mail:message",
           metadata: asMetadata({
             ...baseMetadata,
-            ...parsed.metadata
+            ...rendered.metadata
           })
         };
       } catch (error) {
@@ -24390,15 +24880,15 @@ var ImapMailConnector = class extends Connector {
       }
     }
     if (header) {
-      const summary = await summariseHeader(header);
+      const summary2 = await summariseHeader(header);
       return stubDoc(id, updatedAt, {
         ...baseMetadata,
-        ...summary.metadata
+        ...summary2.metadata
       }, {
         reason: "too_large",
         detail: `\u90AE\u4EF6\u7EA6 ${formatBytes(meta.size)}\uFF0C\u8D85\u8FC7 20MB \u4E0A\u9650`,
         skipped_large: true
-      }, summary.title);
+      }, summary2.title);
     }
     return stubDoc(id, updatedAt, baseMetadata, {
       reason: "too_large",
@@ -24433,11 +24923,12 @@ async function summariseHeader(header) {
       attachmentEncoding: "base64"
     });
     const subject = (email.subject ?? "").trim();
+    const safeSubject = sanitizeEmailSubject(subject, "other");
     const from = email.from?.name || email.from?.address || "";
     const date = email.date ? new Date(email.date) : null;
     const validDate = date && !Number.isNaN(date.getTime()) ? date : null;
     const title = [
-      subject || "(\u65E0\u4E3B\u9898)",
+      safeSubject || "(\u65E0\u4E3B\u9898)",
       from,
       validDate ? formatDate(validDate) : ""
     ].filter(Boolean).join(" \xB7 ");
@@ -24447,8 +24938,8 @@ async function summariseHeader(header) {
         ...email.messageId ? {
           message_id: email.messageId
         } : {},
-        ...subject ? {
-          subject
+        ...safeSubject ? {
+          subject: safeSubject
         } : {},
         ...from ? {
           from
@@ -24484,53 +24975,151 @@ async function docIdFor(accountId, folder, uidValidity, uid) {
   return `mail:${hex.slice(0, 32)}`;
 }
 function normalizeConfig(config) {
-  const server = String(config.server ?? "").trim();
-  if (!server) {
-    throw new Error("\u8BF7\u5728\u914D\u7F6E\u4E2D\u586B\u5199 IMAP \u670D\u52A1\u5668\uFF0C\u4F8B\u5982 imap.163.com:993");
-  }
-  const address = parseServer(server);
-  const username = String(config.username ?? "").trim();
-  if (!username) throw new Error("\u8BF7\u5728\u914D\u7F6E\u4E2D\u586B\u5199\u90AE\u7BB1\u8D26\u53F7");
-  const password = String(config.password ?? "");
-  if (!password) {
-    throw new Error("\u8BF7\u5728\u914D\u7F6E\u4E2D\u586B\u5199\u6388\u6743\u7801 / \u5E94\u7528\u4E13\u7528\u5BC6\u7801\uFF08\u4E0D\u662F\u7F51\u9875\u767B\u5F55\u5BC6\u7801\uFF09");
-  }
-  const security = config.security === "starttls" ? "starttls" : "ssl";
-  const folderList = String(config.folders ?? "INBOX").split(/[,，;；\n]/).map((item) => item.trim()).filter(Boolean);
-  const folders = folderList.length > 0 ? folderList : [
-    "INBOX"
-  ];
+  const folders = parseFolders(config.folders);
   const sinceDays = Math.min(SEARCH_DATE_BUDGET, toSinceDays(config.since_days ?? 90));
-  const maxMessages = clamp(config.max_messages ?? 200, 1, 1e3);
+  const maxMessages = clamp2(config.max_messages ?? 200, 1, 1e3);
+  const verifyTls = config.verify_tls !== false;
+  const accounts = [];
+  const primary = buildAccount(1, {
+    provider: config.provider,
+    username: config.username,
+    password: config.password,
+    server: config.server
+  });
+  accounts.push(primary);
+  for (const slot of [
+    2,
+    3
+  ]) {
+    const rawProvider = String(config[`p${slot}_provider`] ?? "").trim();
+    const username = String(config[`p${slot}_username`] ?? "").trim();
+    if (!username) continue;
+    const password = String(config[`p${slot}_password`] ?? "");
+    const server = String(config[`p${slot}_server`] ?? "").trim();
+    if (!password) {
+      throw new Error(`\u8D26\u53F7 ${slot} \u5DF2\u586B\u5199\u90AE\u7BB1\u5730\u5740\uFF0C\u4F46\u7F3A\u5C11\u6388\u6743\u7801 / \u5E94\u7528\u4E13\u7528\u5BC6\u7801\uFF08\u4E0D\u662F\u7F51\u9875\u767B\u5F55\u5BC6\u7801\uFF09`);
+    }
+    accounts.push(buildAccount(slot, {
+      provider: rawProvider,
+      username,
+      password,
+      server
+    }));
+  }
+  const seen = /* @__PURE__ */ new Map();
+  for (const account of accounts) {
+    const previous = seen.get(account.accountId);
+    if (previous) {
+      throw new Error(`\u8D26\u53F7 ${account.slot} \u4E0E\u8D26\u53F7 ${previous} \u662F\u540C\u4E00\u4E2A\u90AE\u7BB1\uFF08${account.accountId}\uFF09\uFF0C\u8BF7\u53EA\u4FDD\u7559\u4E00\u4E2A\u69FD\u4F4D`);
+    }
+    seen.set(account.accountId, account.slot);
+  }
   return {
-    server,
-    host: address.host,
-    security,
-    username,
-    password,
-    folders: [
-      ...new Set(folders)
-    ],
+    accounts,
+    folders,
     sinceDays,
     maxMessages,
-    verifyTls: config.verify_tls !== false,
-    accountId: `${username}@${address.host}`,
-    // 与 manifest.json 的 version 保持一致；发布时同步修改。
-    appVersion: "0.1.0"
+    verifyTls,
+    appVersion: "0.2.0"
   };
 }
-function clamp(value, min, max) {
+function buildAccount(slot, input) {
+  const provider = normalizeProvider(input.provider);
+  if (provider === "off") {
+    throw new Error(`\u8D26\u53F7 ${slot} \u672A\u542F\u7528`);
+  }
+  const username = String(input.username ?? "").trim();
+  const password = String(input.password ?? "");
+  if (!username) {
+    throw new Error(`\u8D26\u53F7 ${slot} \u7F3A\u5C11\u90AE\u7BB1\u8D26\u53F7`);
+  }
+  if (!password) {
+    throw new Error(`\u8D26\u53F7 ${slot} \u7F3A\u5C11\u6388\u6743\u7801 / \u5E94\u7528\u4E13\u7528\u5BC6\u7801\uFF08\u4E0D\u662F\u7F51\u9875\u767B\u5F55\u5BC6\u7801\uFF09`);
+  }
+  let host;
+  let port;
+  if (provider === "custom") {
+    const server = String(input.server ?? "").trim();
+    if (!server) {
+      throw new Error(`\u8D26\u53F7 ${slot} \u9009\u62E9\u4E86\u300C\u81EA\u5B9A\u4E49\u300D\uFF0C\u8BF7\u5728 IMAP \u670D\u52A1\u5668\u586B\u5199 host:port`);
+    }
+    const address = parseServer(server);
+    host = address.host;
+    port = address.port;
+  } else {
+    const preset = PROVIDER_HOSTS[provider];
+    host = preset.host;
+    port = preset.port;
+  }
+  return {
+    slot,
+    provider,
+    host,
+    port,
+    security: "ssl",
+    username,
+    password,
+    accountId: `${username}@${host}`
+  };
+}
+function normalizeProvider(value) {
+  const provider = String(value ?? "").trim().toLowerCase();
+  if (!provider) return "custom";
+  if (provider === "off") return "off";
+  if (provider === "custom") return "custom";
+  return Object.hasOwn(PROVIDER_HOSTS, provider) ? provider : "custom";
+}
+function parseFolders(value) {
+  const list = String(value ?? "INBOX").split(/[,，;；\n]/).map((item) => item.trim()).filter(Boolean);
+  return list.length > 0 ? [
+    ...new Set(list)
+  ] : [
+    "INBOX"
+  ];
+}
+function accountError(account, error) {
+  const message = error instanceof Error ? error.message : String(error);
+  const prefix = `\u8D26\u53F7 ${account.slot}\uFF08${account.username}\uFF0C${account.host}\uFF09`;
+  if (message.startsWith("\u8D26\u53F7 ")) {
+    return error instanceof Error ? error : new Error(message);
+  }
+  return new Error(`${prefix}\uFF1A${friendlyError(account, message)}`);
+}
+function friendlyError(account, message) {
+  if (/permission denied|网络权限|not granted/i.test(message)) {
+    return `Gety \u672A\u6388\u4E88 ${account.host} \u7F51\u7EDC\u6743\u9650\u3002\u8BF7\u91CD\u65B0\u5B89\u88C5/\u66F4\u65B0\u8FDE\u63A5\u5668\uFF1B\u9884\u8BBE\u90AE\u7BB1\u4F7F\u7528\u5185\u7F6E\u767D\u540D\u5355\uFF0C\u81EA\u5EFA\u670D\u52A1\u5668\u9700\u4E0E\u5B89\u88C5\u65F6\u6388\u6743\u7684\u4E3B\u673A\u4E00\u81F4\u3002`;
+  }
+  if (/证书|certificate|tls handshake|invalid peer/i.test(message)) {
+    return "TLS \u8BC1\u4E66\u6821\u9A8C\u5931\u8D25\u3002\u516C\u5171\u90AE\u7BB1\u8BF7\u4FDD\u6301\u6821\u9A8C\u5F00\u542F\uFF1B\u4EC5\u81EA\u5EFA\u6D4B\u8BD5\u670D\u52A1\u5668\u53EF\u4E34\u65F6\u5173\u95ED\u300C\u6821\u9A8C TLS \u8BC1\u4E66\u300D\u3002";
+  }
+  if (/ECONNREFUSED|ConnectionRefused|连接超时|timed out|无法连接|Connection reset|ECONNRESET/i.test(message)) {
+    return `\u65E0\u6CD5\u8FDE\u63A5 ${account.host}:${account.port}\u3002\u8BF7\u68C0\u67E5\u5730\u5740\u3001\u7AEF\u53E3\u548C\u7F51\u7EDC\uFF1B\u4F01\u4E1A\u90AE\u7BB1\u53EF\u80FD\u9700\u8981 VPN\u3002`;
+  }
+  if (/认证失败|登录失败|AUTHENTICATIONFAILED|invalid credentials|authorization failed/i.test(message)) {
+    return "\u8BA4\u8BC1\u5931\u8D25\uFF1A\u6388\u6743\u7801\u4E0D\u6B63\u786E\u6216\u5DF2\u5931\u6548\u3002163/126/QQ \u8BF7\u7528\u7F51\u9875\u7AEF\u751F\u6210\u7684\u6388\u6743\u7801\uFF0C\u4E0D\u662F\u767B\u5F55\u5BC6\u7801\u3002";
+  }
+  if (/unsafe login/i.test(message)) {
+    return "163/126 \u62D2\u7EDD\u4E86\u5BA2\u6237\u7AEF\u8EAB\u4EFD\uFF08Unsafe Login\uFF09\uFF1A\u8BF7\u786E\u8BA4\u4F7F\u7528\u5BA2\u6237\u7AEF\u6388\u6743\u7801\uFF0C\u5E76\u5728\u7F51\u9875\u7AEF\u5F00\u542F IMAP\u3002";
+  }
+  if (/IMAP.*(未开启|disabled|not enabled)|IMAP service/i.test(message)) {
+    return "\u90AE\u7BB1\u672A\u5F00\u542F IMAP \u670D\u52A1\u3002\u8BF7\u5230\u7F51\u9875\u7AEF \u8BBE\u7F6E \u2192 POP3/SMTP/IMAP\uFF08QQ\uFF1A\u8BBE\u7F6E \u2192 \u8D26\u53F7\uFF09\u5F00\u542F\u540E\u91CD\u8BD5\u3002";
+  }
+  return message;
+}
+function clamp2(value, min, max) {
   const number = Number(value);
   if (!Number.isFinite(number)) return min;
   return Math.min(max, Math.max(min, Math.trunc(number)));
 }
 var __testing = {
   toUid,
-  docIdFor
+  docIdFor,
+  normalizeConfig
 };
 export {
   __testing,
-  ImapMailConnector as default
+  ImapMailConnector as default,
+  normalizeConfig
 };
 /**
 * @license
