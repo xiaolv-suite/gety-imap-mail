@@ -1,21 +1,104 @@
 {
-	"id": "sample_dummy",
-	"name": "Gety Sample Connector",
-	"version": "0.2.0",
+	"id": "xiaolv-imap-mail",
+	"name": "IMAP 邮箱",
+	"version": "0.1.0",
 	"min_gety_app_version": "0.7.0",
+	"sync_version": 1,
 	"capabilities": ["data-source"],
 	"entry": "dist/main.js",
-	"description": "A minimal runnable sample connector that indexes a small Gety introduction.",
+	"icon": "icon.svg",
+	"description": "只读同步 IMAP 邮箱（163/126/QQ/Gmail/iCloud/Fastmail/自建），用授权码或应用专用密码连接，把邮件索引成可搜索的 Markdown 文档。Index IMAP mailboxes as searchable Markdown documents.",
 	"author": {
-		"name": "Gety"
+		"name": "xiaolv-suite",
+		"url": "https://github.com/xiaolv-suite"
 	},
 	"schedule": {
 		"strategy": "interval",
-		"interval_seconds": 3600
+		"interval_seconds": 1800
 	},
-	"permissions": {},
-	"doc_link": {
-		"kind": "url",
-		"field": "url"
+	"permissions": {
+		"net": [
+			{
+				"config_field": "server"
+			}
+		]
+	},
+	"config": {
+		"fields": [
+			{
+				"id": "server",
+				"title": "IMAP 服务器",
+				"type": "text",
+				"required": true,
+				"placeholder": "imap.163.com:993",
+				"description": "格式 host:port，默认 SSL 993。例：imap.163.com:993、imap.qq.com:993、imap.gmail.com:993、imap.mail.me.com:993、imap.fastmail.com:993。"
+			},
+			{
+				"id": "security",
+				"title": "连接加密",
+				"type": "dropdown",
+				"required": true,
+				"default_value": "ssl",
+				"options": [
+					{
+						"value": "ssl",
+						"label": "SSL / TLS（993，推荐）"
+					}
+				],
+				"description": "当前版本只支持 993 隐式 TLS。"
+			},
+			{
+				"id": "username",
+				"title": "邮箱账号",
+				"type": "text",
+				"required": true,
+				"placeholder": "you@163.com",
+				"description": "完整邮箱地址；iCloud 也可先试不带 @ 的用户名。"
+			},
+			{
+				"id": "password",
+				"title": "授权码 / 应用专用密码",
+				"type": "password",
+				"required": true,
+				"description": "163/126/QQ 用网页端生成的授权码；Gmail/iCloud/Fastmail 用应用专用密码。不是网页登录密码。"
+			},
+			{
+				"id": "folders",
+				"title": "文件夹",
+				"type": "text",
+				"default_value": "INBOX",
+				"placeholder": "INBOX",
+				"description": "逗号分隔，默认只同步 INBOX。可填“已发送”“Archive”等；重叠文件夹（如 Gmail 的 All Mail 与 INBOX）同选时会出现重复文档。"
+			},
+			{
+				"id": "since_days",
+				"title": "首次同步范围（天）",
+				"type": "number",
+				"default_value": 90,
+				"description": "首次只同步最近 N 天，0 = 全部历史。可自行调大，但首轮更慢。163/QQ 若网页端“收取范围”设为最近 30 天，IMAP 只能看到 30 天。"
+			},
+			{
+				"id": "max_messages",
+				"title": "每轮邮件上限",
+				"type": "number",
+				"default_value": 200,
+				"description": "1–1000。每轮总预算：新邮件优先，余额用于历史回填；积压会在后续轮次继续。"
+			},
+			{
+				"id": "verify_tls",
+				"title": "校验 TLS 证书",
+				"type": "checkbox",
+				"default_value": true,
+				"description": "默认开启，仅自建/自签服务器才关闭（关闭有中间人风险）。"
+			}
+		]
+	},
+	"schema": {
+		"extra_gety_indexed_fields": [
+			{ "field": "from", "strategy": "fast_text" },
+			{ "field": "to", "strategy": "fast_text" },
+			{ "field": "folder", "strategy": "fast_text" },
+			{ "field": "message_id", "strategy": "fast_text" }
+		]
 	}
 }

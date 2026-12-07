@@ -1,74 +1,73 @@
-import * as esbuild from 'esbuild';
-import { denoPlugins } from '@luca/esbuild-deno-loader';
-import { builtinModules } from 'node:module';
 import { generateManifestConfig } from './generate-manifest-config.ts';
 
 const watch = Deno.args.includes('--watch');
-const configPath = `${Deno.cwd()}/deno.json`;
+const root = filePath(new URL('../', import.meta.url));
+const entry = filePath(new URL('../src/index.ts', import.meta.url));
+const outfile = filePath(new URL('../dist/main.js', import.meta.url));
 
-const nodeBuiltinModules = new Set(builtinModules);
-const nodeBuiltinAliasPlugin: esbuild.Plugin = {
-	name: 'node-builtin-alias',
-	setup(build) {
-		build.onResolve({ filter: /^[^./][^:]*$/ }, (args) => {
-			if (!nodeBuiltinModules.has(args.path)) {
-				return undefined;
-			}
-
-			return {
-				path: `node:${args.path}`,
-				external: true,
-			};
-		});
-	},
-};
-
-const manifestConfigPlugin: esbuild.Plugin = {
-	name: 'manifest-config',
-	setup(build) {
-		build.onStart(async () => {
-			await generateManifestConfig();
-		});
-	},
-};
-
-const options: esbuild.BuildOptions = {
-	entryPoints: ['src/index.ts'],
-	outfile: 'dist/main.js',
-	bundle: true,
-	format: 'esm',
-	platform: 'neutral',
-	target: 'es2022',
-	treeShaking: true,
-	sourcemap: true,
-	sourcesContent: true,
-	external: ['@gety-ai/connector-sdk'],
-	plugins: [
-		manifestConfigPlugin,
-		nodeBuiltinAliasPlugin,
-		...denoPlugins({
-			configPath,
-		}),
-	],
-	logLevel: 'info',
-};
-
-if (watch) {
-	const context = await esbuild.context(options);
-	await context.watch();
-	void watchManifestConfig();
-	console.log('Watching src/index.ts, manifest.json, and dependencies...');
-} else {
-	await esbuild.build(options);
-	esbuild.stop();
+/**
+ * 用 Deno 自带打包器生成单文件入口。
+ *
+ * 不能用 esbuild + @luca/esbuild-deno-loader：linkedom 与 imapflow 这类
+ * 依赖无法解析（`unreachable` / CJS 入口），而 Gety 沙箱禁止运行时
+ * npm/远程导入，所有依赖必须打进 dist/main.js。
+ */
+async function build(): Promise<void> {
+	await generateManifestConfig();
+	const command = new Deno.Command(Deno.execPath(), {
+		args: [
+			'bundle',
+			'--external',
+			'@gety-ai/connector-sdk',
+			'--sourcemap=external',
+			'-o',
+			outfile,
+			entry,
+		],
+		cwd: root,
+		stdout: 'inherit',
+		stderr: 'inherit',
+	});
+	const result = await command.output();
+	if (!result.success) {
+		throw new Error(`deno bundle failed with exit code ${result.code}`);
+	}
 }
 
-async function watchManifestConfig(): Promise<void> {
-	const watcher = Deno.watchFs('manifest.json');
+function filePath(url: URL): string {
+	const path = decodeURIComponent(url.pathname);
+	return Deno.build.os === 'windows' && /^\/[A-Za-z]:/.test(path)
+		? path.slice(1)
+		: path;
+}
+
+await build();
+
+if (watch) {
+	await watchSources();
+}
+
+async function watchSources(): Promise<void> {
+	console.log('Watching src/, manifest.json and deno.json...');
+	const watcher = Deno.watchFs([root], { recursive: true });
+	let timer: ReturnType<typeof setTimeout> | undefined;
 	for await (const event of watcher) {
-		if (event.kind === 'access') {
-			continue;
-		}
-		await generateManifestConfig();
+		if (event.kind === 'access') continue;
+		const relevant = event.paths.some((path) => {
+			const relative = path.slice(root.length).replace(/^[\\/]+/, '');
+			const separator = Deno.build.os === 'windows' ? '\\' : '/';
+			return relative === 'manifest.json' || relative === 'deno.json' ||
+				relative.startsWith(`src${separator}`);
+		});
+		if (!relevant) continue;
+		if (timer !== undefined) clearTimeout(timer);
+		timer = setTimeout(async () => {
+			timer = undefined;
+			try {
+				await build();
+			} catch (error) {
+				console.error(error instanceof Error ? error.message : error);
+			}
+		}, 300);
 	}
 }

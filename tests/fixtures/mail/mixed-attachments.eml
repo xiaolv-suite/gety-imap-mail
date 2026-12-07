@@ -1,0 +1,31 @@
+From: boss@corp.example
+Subject: =?utf-8?b?5oql5Lu35Y2V?=
+Message-ID: <mix-3@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="===============2846134903074675714=="
+
+--===============2846134903074675714==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+
+见附件报价。
+
+--===============2846134903074675714==
+Content-Type: text/csv
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename*=utf-8''%E6%8A%A5%E4%BB%B7.csv
+MIME-Version: 1.0
+
+Y29sMSxjb2wyCjEsMgo=
+
+--===============2846134903074675714==
+Content-Type: image/png
+Content-Transfer-Encoding: base64
+Content-Disposition: inline; filename="logo.png"
+Content-ID: <logo@example>
+MIME-Version: 1.0
+
+iVBORw0KGgowMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw
+MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw
+
+--===============2846134903074675714==--
