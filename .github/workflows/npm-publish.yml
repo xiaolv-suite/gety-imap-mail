@@ -1,7 +1,12 @@
-# Publishes the npm package when a v* tag is pushed, next to the GitHub Release
-# that release.yml publishes from the same tag. Uses npm trusted publishing
-# (OIDC), so no npm token: the trusted publisher of the package on npmjs.com
-# names this repository and this file, so keep it npm-publish.yml.
+# Publishes the npm package from a manual run, next to the GitHub Release that
+# release.yml publishes on a v* tag. Uses npm trusted publishing (OIDC), so no
+# npm token: the trusted publisher of the package on npmjs.com names this
+# repository and this file, so keep it npm-publish.yml.
+#
+# Disabled on tag pushes until npm is set up: the first `npm publish` has to be
+# done by hand and the trusted publisher configured, otherwise every tag leaves
+# a failed run. To publish from here, run this workflow manually on the tag
+# (Actions -> Publish to npm -> Run workflow -> select the tag ref).
 #
 # Not part of release.yml: other repositories call release.yml, and a caller
 # must grant every permission a called job requests, even a job that is
@@ -14,8 +19,10 @@
 name: Publish to npm
 
 on:
-  push:
-    tags: ['v*']
+  workflow_dispatch:
+  # npm 首发前保持关闭；配置好 npm 包与 trusted publisher 后再启用：
+  # push:
+  #   tags: ['v*']
 
 permissions: {}
 
