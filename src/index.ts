@@ -108,10 +108,47 @@ export default class ImapMailConnector
 		const signal = this.signal;
 		const failures: Array<{ slot: number; username: string; message: string }> =
 			[];
+		const nowIso = new Date().toISOString();
+		state.diagnostics ??= { accounts: {} };
+		for (const account of config.accounts) {
+			const key = String(account.slot);
+			const entry = state.diagnostics.accounts[key] ?? {
+				slot: account.slot,
+				username: account.username,
+				host: account.host,
+				folders: {},
+			};
+			entry.username = account.username;
+			entry.host = account.host;
+			entry.lastError = undefined;
+			for (const folder of Object.values(entry.folders)) {
+				folder.newThisRound = 0;
+			}
+			state.diagnostics.accounts[key] = entry;
+		}
+
+		// OTP 降噪：24h 后删除；删除记录保留 7 天；总量上限 500。
+		state.otpNoise ??= [];
+		const cutoff24h = Date.now() - 24 * 60 * 60 * 1000;
+		const cutoff7d = Date.now() - 7 * 24 * 60 * 60 * 1000;
+		const toDelete = state.otpNoise.filter((entry) =>
+			!entry.deletedAt && Date.parse(entry.emittedAt) <= cutoff24h
+		);
+		if (toDelete.length > 0) {
+			yield { updates: toDelete.map((entry) => del(entry.id)) };
+			for (const entry of toDelete) entry.deletedAt = nowIso;
+		}
+		state.otpNoise = state.otpNoise
+			.filter((entry) =>
+				!entry.deletedAt || Date.parse(entry.deletedAt) > cutoff7d
+			)
+			.sort((a, b) => Date.parse(b.emittedAt) - Date.parse(a.emittedAt))
+			.slice(0, 500);
 
 		for (const account of config.accounts) {
 			signal.throwIfAborted();
 			let session: ImapSession | null = null;
+			let currentNamespace: string | null = null;
 			try {
 				session = await ImapSession.open({
 					server: `${account.host}:${account.port}`,
@@ -139,6 +176,7 @@ export default class ImapMailConnector
 					const namespace = account.slot === 1
 						? folder.wire
 						: `${account.accountId}#${account.slot}#${folder.wire}`;
+					currentNamespace = namespace;
 					console.info(
 						`IMAP: 账号 ${account.slot} (${account.username}) syncing ${folder.decoded}`,
 					);
@@ -164,6 +202,12 @@ export default class ImapMailConnector
 					username: account.username,
 					message,
 				});
+				const diag = state.diagnostics?.accounts[String(account.slot)];
+				if (diag) diag.lastError = message;
+				if (currentNamespace) {
+					folderDiagnostics(state, account, currentNamespace).lastError =
+						message;
+				}
 				console.info(
 					`IMAP: 账号 ${account.slot}（${account.username}）失败：${message}`,
 				);
@@ -182,10 +226,16 @@ export default class ImapMailConnector
 			`IMAP: poll done; ${summary}; state ${estimateStateBytes(state)} bytes`,
 		);
 
+		const diagDoc = stabilizeDiagnostics(
+			state,
+			diagnosticsDoc(state, '1970-01-01T00:00:00.000Z'),
+			nowIso,
+		);
 		if (
 			config.accounts.length > 0 &&
 			failures.length === config.accounts.length
 		) {
+			yield { updates: [upsert(diagDoc)] };
 			throw new Error(
 				`全部 ${config.accounts.length} 个账号同步失败：${
 					failures.map((item) =>
@@ -195,6 +245,7 @@ export default class ImapMailConnector
 			);
 		}
 
+		yield { updates: [upsert(diagDoc)], state };
 		yield { updates: [], state };
 	}
 
@@ -206,6 +257,8 @@ export default class ImapMailConnector
 		const { session, state, account, config, budget, signal } = context;
 		const wire = folder.wire;
 		const key = folderKey(namespace);
+		let emittedDocs = 0;
+		let backfillRemaining = 0;
 		const status = await session.examine(wire);
 		const validity = status.uidValidity;
 
@@ -325,9 +378,12 @@ export default class ImapMailConnector
 				validity,
 				account,
 				config,
+				state,
 				batch,
 			);
 			if (built.updates.length > 0) yield { updates: built.updates };
+			recordOtpNoise(state, built.updates);
+			emittedDocs += built.entries.length;
 			folderState = advanceIncremental(folderState, batch);
 			state.folders[key] = folderState;
 			snapshotState = setSnapshotEntries(snapshotState, built.entries);
@@ -360,11 +416,14 @@ export default class ImapMailConnector
 					validity,
 					account,
 					config,
+					state,
 					batch,
 				);
 				if (built.updates.length > 0) {
 					yield { updates: built.updates };
 				}
+				recordOtpNoise(state, built.updates);
+				emittedDocs += built.entries.length;
 				folderState = advanceBackfill(folderState, batch);
 				state.folders[key] = folderState;
 				snapshotState = setSnapshotEntries(
@@ -377,11 +436,15 @@ export default class ImapMailConnector
 					`IMAP: 账号 ${account.slot} ${folder.decoded} backfill ${batch.length} (${built.missing.length} missing), remaining budget ${budget.remaining}`,
 				);
 			}
+			backfillRemaining = folderState.backfill?.active
+				? Math.max(0, candidates.length - backfillIndex)
+				: 0;
 			if (
 				folderState.backfill?.active && backfillIndex >= candidates.length
 			) {
 				folderState = finishBackfill(folderState);
 				state.folders[key] = folderState;
+				backfillRemaining = 0;
 			}
 		}
 
@@ -437,6 +500,17 @@ export default class ImapMailConnector
 				state.folders[key] = folderState;
 			}
 		}
+
+		const diag = folderDiagnostics(state, account, namespace);
+		if (!diag.lastSuccessAt || emittedDocs > 0) {
+			diag.lastSuccessAt = new Date().toISOString();
+		}
+		diag.uidValidity = validity;
+		diag.lastUid = folderState.lastUid;
+		diag.newThisRound = (diag.newThisRound ?? 0) + emittedDocs;
+		diag.totalIndexed = (diag.totalIndexed ?? 0) + emittedDocs;
+		diag.backfillRemaining = backfillRemaining;
+		delete diag.lastError;
 	}
 
 	async *#deleteBatches(
@@ -481,6 +555,7 @@ export default class ImapMailConnector
 		uidValidity: string,
 		account: AccountConfig,
 		config: NormalizedConfig,
+		state: ImapState,
 		uids: readonly number[],
 	): Promise<{
 		updates: DocUpdate[];
@@ -517,6 +592,7 @@ export default class ImapMailConnector
 
 		const updates: DocUpdate[] = [];
 		const entries: [number, string][] = [];
+		const threads = new Set<string>();
 		for (const uid of uids) {
 			const meta = wanted.get(uid);
 			if (!meta) continue;
@@ -531,8 +607,22 @@ export default class ImapMailConnector
 				rawMap.get(uid),
 				headerMap.get(uid),
 			);
-			updates.push(upsert(doc));
+			const metadata = doc.metadata as unknown as Record<string, unknown>;
+			const isOtp = metadata?.category === 'otp';
+			const deletedOtp = isOtp &&
+				(state.otpNoise ?? []).some((entry) =>
+					entry.id === doc.id && entry.deletedAt
+				);
+			if (!isOtp) {
+				const threadId = attachThread(doc, state);
+				if (threadId) threads.add(threadId);
+			}
+			if (!deletedOtp) updates.push(upsert(doc));
 			entries.push([uid, id]);
+		}
+		for (const threadId of threads) {
+			const thread = state.threads?.[threadId];
+			if (thread) updates.push(upsert(threadDoc(threadId, thread)));
 		}
 		return { updates, entries, missing };
 	}
@@ -632,6 +722,7 @@ export default class ImapMailConnector
 					content_format: 'markdown',
 					doc_updated_at: updatedAt,
 					doc_type: 'mail:message',
+					...(category === 'otp' ? { hide_from_search: true } : {}),
 					metadata: asMetadata({
 						...baseMetadata,
 						...rendered.metadata,
@@ -811,6 +902,210 @@ function escapeMarkdownText(value: string): string {
 		.replace(/[\r\n\t]+/g, ' ')
 		.replace(/[\\`[\]()<>]/g, (char) => `\\${char}`)
 		.trim();
+}
+
+export function attachThread(doc: WireDoc, state: ImapState): string {
+	const metadata = doc.metadata as unknown as Record<string, unknown>;
+	const threadId = typeof metadata?.thread_id === 'string'
+		? metadata.thread_id.trim()
+		: '';
+	if (!threadId) return '';
+	doc.parent_id = `mail:thread:${threadId}`;
+	updateThreadState(state, threadId, doc, metadata);
+	return threadId;
+}
+
+function updateThreadState(
+	state: ImapState,
+	threadId: string,
+	doc: WireDoc,
+	metadata: Record<string, unknown>,
+): void {
+	state.threads ??= {};
+	const subject = String(
+		metadata.thread_subject ?? metadata.subject ?? '(无主题)',
+	).slice(0, 120);
+	const date = doc.doc_updated_at ?? new Date().toISOString();
+	const previous = state.threads[threadId];
+	const dedupeKey = typeof metadata.message_id === 'string' &&
+			metadata.message_id.trim()
+		? metadata.message_id.trim()
+		: doc.id;
+	if (previous?.ids?.includes(dedupeKey)) {
+		return;
+	}
+	if (!previous && Object.keys(state.threads).length >= 2000) {
+		const oldest = Object.entries(state.threads).sort((a, b) =>
+			a[1].lastDate.localeCompare(b[1].lastDate)
+		)[0];
+		if (oldest) {
+			delete state.threads[oldest[0]];
+		}
+	}
+	const ids = previous?.ids ?? [];
+	ids.push(dedupeKey);
+	if (ids.length > 50) ids.splice(0, ids.length - 50);
+	state.threads[threadId] = {
+		subject,
+		count: (previous?.count ?? 0) + 1,
+		lastDate: previous && previous.lastDate > date ? previous.lastDate : date,
+		ids,
+	};
+	enforceThreadIdBudget(state);
+}
+
+function enforceThreadIdBudget(state: ImapState): void {
+	const total = () =>
+		Object.values(state.threads ?? {}).reduce(
+			(sum, thread) => sum + (thread.ids?.length ?? 0),
+			0,
+		);
+	while (total() > 20_000) {
+		const oldest = Object.entries(state.threads ?? {}).sort((a, b) =>
+			a[1].lastDate.localeCompare(b[1].lastDate)
+		).find(([, thread]) => (thread.ids?.length ?? 0) > 0);
+		if (!oldest) break;
+		oldest[1].ids = [];
+	}
+}
+
+function threadDoc(
+	threadId: string,
+	thread: { subject: string; count: number; lastDate: string },
+): WireDoc {
+	return {
+		id: `mail:thread:${threadId}`,
+		title: `会话：${thread.subject}`.slice(0, 120),
+		content: `本会话共 ${thread.count} 封，最近 ${
+			thread.lastDate.slice(0, 10)
+		}`,
+		content_format: 'markdown',
+		doc_type: 'mail:thread',
+		doc_updated_at: thread.lastDate,
+		metadata: asMetadata({
+			thread_id: threadId,
+			thread_subject: thread.subject,
+			thread_count: thread.count,
+		}),
+	};
+}
+
+function recordOtpNoise(state: ImapState, updates: DocUpdate[]): void {
+	state.otpNoise ??= [];
+	const seen = new Set(state.otpNoise.map((entry) => entry.id));
+	for (const update of updates) {
+		if (update.kind !== 'upsert') continue;
+		const doc = update.doc;
+		const metadata = doc.metadata as unknown as Record<string, unknown>;
+		if (metadata?.category !== 'otp') continue;
+		if (seen.has(doc.id)) continue;
+		seen.add(doc.id);
+		state.otpNoise.push({
+			id: doc.id,
+			emittedAt: new Date().toISOString(),
+		});
+	}
+}
+
+function folderDiagnostics(
+	state: ImapState,
+	account: AccountConfig,
+	namespace: string,
+): import('./imap/state.ts').FolderDiagnostics {
+	state.diagnostics ??= { accounts: {} };
+	const key = String(account.slot);
+	const entry = state.diagnostics.accounts[key] ?? {
+		slot: account.slot,
+		username: account.username,
+		host: account.host,
+		folders: {},
+	};
+	entry.folders[namespace] ??= {};
+	state.diagnostics.accounts[key] = entry;
+	return entry.folders[namespace];
+}
+
+function contentSignature(value: string): string {
+	let hash = 2166136261;
+	for (let i = 0; i < value.length; i += 1) {
+		hash ^= value.charCodeAt(i);
+		hash = Math.imul(hash, 16777619);
+	}
+	return (hash >>> 0).toString(16);
+}
+
+function stabilizeDiagnostics(
+	state: ImapState,
+	doc: WireDoc,
+	now: string,
+): WireDoc {
+	state.diagnostics ??= { accounts: {} };
+	const signature = contentSignature(doc.content ?? '');
+	if (
+		state.diagnostics.signature === signature && state.diagnostics.updatedAt
+	) {
+		doc.doc_updated_at = state.diagnostics.updatedAt;
+		doc.metadata = asMetadata({ updated_at: state.diagnostics.updatedAt });
+		return doc;
+	}
+	state.diagnostics.signature = signature;
+	state.diagnostics.updatedAt = doc.doc_updated_at ?? now;
+	return doc;
+}
+
+function diagnosticsDoc(state: ImapState, fallbackNow: string): WireDoc {
+	const diagnostics = state.diagnostics ?? { accounts: {} };
+	const successTimes = Object.values(diagnostics.accounts).flatMap((account) =>
+		Object.values(account.folders).map((folder) => folder.lastSuccessAt ?? '')
+	).filter(Boolean).sort();
+	const latest = successTimes.at(-1) ??
+		state.diagnostics?.updatedAt ??
+		fallbackNow;
+	const lines = ['# 邮件同步状态', '', `更新：${latest}`];
+	const accounts = Object.values(diagnostics.accounts).sort((a, b) =>
+		a.slot - b.slot
+	);
+	if (accounts.length === 0) lines.push('', '还没有同步过任何账号。');
+	for (const account of accounts) {
+		lines.push('', `## 账号 ${account.slot} · ${account.username}`);
+		if (account.lastError) {
+			lines.push(`> 最近错误：${account.lastError}`);
+		}
+		const folders = Object.entries(account.folders).sort((a, b) =>
+			a[0].localeCompare(b[0])
+		);
+		if (folders.length === 0) {
+			lines.push('', '（还没有文件夹记录）');
+			continue;
+		}
+		lines.push(
+			'',
+			'| 文件夹 | 最近成功 | UIDVALIDITY | Last UID | 本轮新增 | 回填剩余 | 总收录 | 最近错误 |',
+			'| --- | --- | --- | --- | --- | --- | --- | --- |',
+		);
+		for (const [name, folder] of folders) {
+			lines.push(
+				`| ${cell(name)} | ${cell(folder.lastSuccessAt ?? '-')} | ${
+					cell(folder.uidValidity ?? '-')
+				} | ${folder.lastUid ?? '-'} | ${folder.newThisRound ?? 0} | ${
+					folder.backfillRemaining ?? 0
+				} | ${folder.totalIndexed ?? 0} | ${cell(folder.lastError ?? '-')} |`,
+			);
+		}
+	}
+	return {
+		id: 'mail:diagnostics',
+		title: '邮件同步状态',
+		content: lines.join('\n'),
+		content_format: 'markdown',
+		doc_type: 'mail:diagnostics',
+		doc_updated_at: latest,
+		metadata: asMetadata({ updated_at: latest }),
+	};
+}
+
+function cell(value: string): string {
+	return value.replace(/\|/g, '\\|').replace(/[\r\n]+/g, ' ');
 }
 
 function mailboxLink(
@@ -1172,4 +1467,13 @@ function clamp(value: unknown, min: number, max: number): number {
 }
 
 // 保留给测试：确认 UID 数值归一化与状态模块一致。
-export const __testing = { toUid, docIdFor, normalizeConfig, mailboxLink };
+export const __testing = {
+	toUid,
+	stabilizeDiagnostics,
+	docIdFor,
+	normalizeConfig,
+	mailboxLink,
+	attachThread,
+	threadDoc,
+	diagnosticsDoc,
+};

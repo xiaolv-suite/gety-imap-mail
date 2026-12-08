@@ -1,9 +1,9 @@
 {
 	"id": "xiaolv-imap-mail",
 	"name": "IMAP 邮箱",
-	"version": "0.3.1",
+	"version": "0.3.2",
 	"min_gety_app_version": "0.7.0",
-	"sync_version": 2,
+	"sync_version": 3,
 	"capabilities": [
 		"data-source"
 	],
@@ -286,6 +286,46 @@
 			},
 			{
 				"field": "message_id",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "thread_id",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "thread_subject",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "category",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "merchant",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "amount",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "currency",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "order_id",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "tracking_no",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "due_date",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "invoice_no",
 				"strategy": "fast_text"
 			}
 		]

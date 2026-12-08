@@ -640,6 +640,128 @@ function renderGeneric(
 	};
 }
 
+interface StructuredFields {
+	merchant?: string;
+	amount?: string;
+	currency?: string;
+	order_id?: string;
+	tracking_no?: string;
+	due_date?: string;
+	invoice_no?: string;
+}
+
+/** 金额只保留数字/小数点/负号；币种单独存。 */
+function numericAmount(value: string | undefined): string | undefined {
+	if (!value) return undefined;
+	const digits = value.replace(/[^\d.-]/g, '');
+	return /\d/.test(digits) ? digits : undefined;
+}
+
+function currencyOf(value: string | undefined): string | undefined {
+	if (!value) return undefined;
+	if (/^HK\$/i.test(value)) return 'HKD';
+	if (/^US\$/i.test(value)) return 'USD';
+	if (/^[¥￥]/.test(value) || /(?:CNY|RMB|元)\s*$/i.test(value)) {
+		return 'CNY';
+	}
+	if (/^€/.test(value)) return 'EUR';
+	if (/^£/.test(value)) return 'GBP';
+	if (/^\$/.test(value)) return 'USD';
+	return undefined;
+}
+
+function pickStructuredAmount(
+	text: string,
+	parsed: ParsedEmail,
+	category: Category,
+): string | undefined {
+	let value: string | undefined;
+	if (category === 'invoice') {
+		value = pickInvoiceAmount(text, parsed);
+	} else if (category === 'bill') {
+		value = pickLabeledMoney(
+			text,
+			'本期应还(?:金额)?|应还金额|本期账单金额|total\\s*due|amount\\s*due|current\\s*balance|new\\s*balance',
+		) ?? pickAnyMoney(text);
+	} else {
+		value = pickLabeledMoney(
+			text,
+			'订单金额|实付金额|支付金额|付款金额|续费金额|订阅金额|票价|金额|total|amount',
+		);
+	}
+	return value && moneyValue(value) !== 0 ? value : undefined;
+}
+
+function pickStructuredOrderNo(text: string): string | undefined {
+	return text.match(
+		/(?:订单号|订单编号|交易号|order\s*(?:#|no\.?|number))[:：\s#]*([A-Z0-9-]{4,})/i,
+	)?.[1];
+}
+
+function pickStructuredTrackingNo(
+	text: string,
+	category: Category,
+): string | undefined {
+	const specific = text.match(
+		/(?:快递单号|运单号|物流单号|包裹单号|tracking\s*(?:#|no\.?|number))[:：\s]*([A-Z0-9][A-Z0-9-]{5,})/i,
+	);
+	if (specific?.[1]) return specific[1];
+	// 只有通知类允许裸「单号」，避免把账单号/工单号误当快递单号。
+	if (category !== 'notification' && category !== 'other') return undefined;
+	const generic = text.match(/单号[:：\s]*([A-Z0-9][A-Z0-9-]{5,})/i);
+	if (!generic?.[1]) return undefined;
+	const index = generic.index ?? 0;
+	const prefix = text.slice(Math.max(0, index - 1), index);
+	if (prefix === '订' || prefix === '账' || prefix === '工') {
+		return undefined;
+	}
+	return generic[1];
+}
+
+function pickStructuredDueDate(text: string): string | undefined {
+	const due = pickDueDate(text);
+	if (due) return due;
+	const renewal = text.match(
+		/(?:下次续费日|续费日期|下次扣费日|renewal\s*date|next\s*billing\s*date)[:：\s]*([^\n|]{4,48})/i,
+	);
+	if (!renewal) return undefined;
+	const date = pickDateLike(renewal[1]);
+	return date ? formatDate(date) : undefined;
+}
+
+/** 从模板同源的抽取规则落扁平 metadata；抽不到不写空键。 */
+function extractStructuredFields(
+	parsed: ParsedEmail,
+	category: Category,
+): StructuredFields {
+	const text = redactSensitive(
+		`${parsed.metadata.subject}\n${parsed.content}`,
+	).text;
+	const out: StructuredFields = {};
+	const merchant = category === 'invoice'
+		? pickInvoiceIssuer(text, parsed)
+		: sourceOf(parsed);
+	if (merchant && merchant !== '未知发件人') {
+		out.merchant = clamp(merchant, 60);
+	}
+	const amount = pickStructuredAmount(text, parsed, category);
+	const amountDigits = numericAmount(amount);
+	if (amountDigits) {
+		out.amount = amountDigits;
+		const currency = currencyOf(amount);
+		if (currency) out.currency = currency;
+	}
+	const orderID = pickStructuredOrderNo(text);
+	if (orderID) out.order_id = orderID;
+	const trackingNo = pickStructuredTrackingNo(text, category);
+	if (trackingNo) out.tracking_no = trackingNo;
+	const dueDate = pickStructuredDueDate(text);
+	if (dueDate) out.due_date = dueDate;
+	const invoiceNo = pickInvoiceNo(text);
+	if (invoiceNo) out.invoice_no = invoiceNo;
+	return out;
+}
+
 const RENDERERS: Record<
 	Category,
 	(parsed: ParsedEmail) => { title: string; content: string }
@@ -693,6 +815,12 @@ export function renderEmail(parsed: ParsedEmail): RenderedEmail {
 		? rendered.content
 		: rendered.content.replace(/\[图片(?::[^\]]*)?\]/g, '');
 	const lowHint = categoryHintFor(classification);
+	const structured = extractStructuredFields(parsed, classification.category);
+	const threadSubject = parsed.metadata.thread_subject === undefined
+		? undefined
+		: classification.category === 'otp'
+		? '验证码邮件'
+		: redactSensitive(parsed.metadata.thread_subject).text.trim();
 	return {
 		...rendered,
 		title: sanitizeEmailTitle(rendered.title, classification.category),
@@ -703,7 +831,9 @@ export function renderEmail(parsed: ParsedEmail): RenderedEmail {
 				parsed.metadata.subject,
 				classification.category,
 			),
+			...(threadSubject !== undefined ? { thread_subject: threadSubject } : {}),
 			category: classification.category,
+			...structured,
 			category_confidence: classification.confidence,
 			...(classification.confidence === 'low'
 				? {

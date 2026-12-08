@@ -32,9 +32,50 @@ export interface FolderState {
 	backfill?: BackfillState;
 }
 
+export interface FolderDiagnostics {
+	lastSuccessAt?: string;
+	lastError?: string;
+	uidValidity?: string;
+	lastUid?: number;
+	newThisRound?: number;
+	backfillRemaining?: number;
+	totalIndexed?: number;
+}
+
+export interface AccountDiagnostics {
+	slot: number;
+	username: string;
+	host: string;
+	lastError?: string;
+	folders: Record<string, FolderDiagnostics>;
+}
+
+export interface DiagnosticsState {
+	updatedAt?: string;
+	signature?: string;
+	accounts: Record<string, AccountDiagnostics>;
+}
+
+export interface OtpNoiseEntry {
+	id: string;
+	emittedAt: string;
+	deletedAt?: string;
+}
+
+export interface ThreadState {
+	subject: string;
+	count: number;
+	lastDate: string;
+	/** 已计数的消息 doc id（每线程最多 200 个，重投去重用）。 */
+	ids?: string[];
+}
+
 export interface ImapState {
 	v: typeof STATE_VERSION;
 	folders: Record<string, FolderState>;
+	diagnostics?: DiagnosticsState;
+	otpNoise?: OtpNoiseEntry[];
+	threads?: Record<string, ThreadState>;
 }
 
 export interface FullScanPolicy {
@@ -101,6 +142,9 @@ export function normalizeState(raw: unknown): ImapState {
 	const value = raw as {
 		v?: unknown;
 		folders?: unknown;
+		diagnostics?: unknown;
+		otpNoise?: unknown;
+		threads?: unknown;
 	};
 	if (toUid(value.v) !== STATE_VERSION) return emptyState();
 	const foldersRaw = value.folders;
@@ -140,7 +184,131 @@ export function normalizeState(raw: unknown): ImapState {
 			...(backfill ? { backfill } : {}),
 		};
 	}
-	return { v: STATE_VERSION, folders };
+	const diagnostics = normalizeDiagnostics(value.diagnostics);
+	const otpNoise = normalizeOtpNoise(value.otpNoise);
+	const threads = normalizeThreads(value.threads);
+	return {
+		v: STATE_VERSION,
+		folders,
+		...(diagnostics ? { diagnostics } : {}),
+		...(otpNoise ? { otpNoise } : {}),
+		...(threads ? { threads } : {}),
+	};
+}
+
+function normalizeDiagnostics(raw: unknown): DiagnosticsState | undefined {
+	if (!raw || typeof raw !== 'object') return undefined;
+	const value = raw as {
+		updatedAt?: unknown;
+		signature?: unknown;
+		accounts?: unknown;
+	};
+	const accountsRaw = value.accounts;
+	if (!accountsRaw || typeof accountsRaw !== 'object') return undefined;
+	const accounts: Record<string, AccountDiagnostics> = {};
+	for (
+		const [key, accountRaw] of Object.entries(
+			accountsRaw as Record<string, unknown>,
+		)
+	) {
+		if (!accountRaw || typeof accountRaw !== 'object') continue;
+		const account = accountRaw as Record<string, unknown>;
+		const foldersRaw = account.folders;
+		const folders: Record<string, FolderDiagnostics> = {};
+		if (foldersRaw && typeof foldersRaw === 'object') {
+			for (
+				const [folder, folderRaw] of Object.entries(
+					foldersRaw as Record<string, unknown>,
+				)
+			) {
+				if (!folderRaw || typeof folderRaw !== 'object') continue;
+				const item = folderRaw as Record<string, unknown>;
+				folders[folder] = {
+					...(typeof item.lastSuccessAt === 'string'
+						? { lastSuccessAt: item.lastSuccessAt }
+						: {}),
+					...(typeof item.lastError === 'string'
+						? { lastError: item.lastError }
+						: {}),
+					...(typeof item.uidValidity === 'string'
+						? { uidValidity: item.uidValidity }
+						: {}),
+					...(typeof item.lastUid === 'number'
+						? { lastUid: item.lastUid }
+						: {}),
+					...(typeof item.newThisRound === 'number'
+						? { newThisRound: item.newThisRound }
+						: {}),
+					...(typeof item.backfillRemaining === 'number'
+						? { backfillRemaining: item.backfillRemaining }
+						: {}),
+					...(typeof item.totalIndexed === 'number'
+						? { totalIndexed: item.totalIndexed }
+						: {}),
+				};
+			}
+		}
+		accounts[key] = {
+			slot: toUid(account.slot),
+			username: String(account.username ?? ''),
+			host: String(account.host ?? ''),
+			...(typeof account.lastError === 'string'
+				? { lastError: account.lastError }
+				: {}),
+			folders,
+		};
+	}
+	return {
+		...(typeof value.updatedAt === 'string'
+			? { updatedAt: value.updatedAt }
+			: {}),
+		...(typeof value.signature === 'string'
+			? { signature: value.signature }
+			: {}),
+		accounts,
+	};
+}
+
+function normalizeOtpNoise(raw: unknown): OtpNoiseEntry[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const out: OtpNoiseEntry[] = [];
+	for (const item of raw) {
+		if (!item || typeof item !== 'object') continue;
+		const value = item as Record<string, unknown>;
+		if (typeof value.id !== 'string' || !value.id) continue;
+		if (typeof value.emittedAt !== 'string') continue;
+		out.push({
+			id: value.id,
+			emittedAt: value.emittedAt,
+			...(typeof value.deletedAt === 'string'
+				? { deletedAt: value.deletedAt }
+				: {}),
+		});
+	}
+	return out;
+}
+
+function normalizeThreads(
+	raw: unknown,
+): Record<string, ThreadState> | undefined {
+	if (!raw || typeof raw !== 'object') return undefined;
+	const out: Record<string, ThreadState> = {};
+	for (const [id, item] of Object.entries(raw as Record<string, unknown>)) {
+		if (!item || typeof item !== 'object') continue;
+		const value = item as Record<string, unknown>;
+		if (
+			typeof value.subject !== 'string' || typeof value.lastDate !== 'string'
+		) continue;
+		out[id] = {
+			subject: value.subject,
+			count: toUid(value.count),
+			lastDate: value.lastDate,
+			ids: Array.isArray(value.ids)
+				? value.ids.filter((item): item is string => typeof item === 'string')
+				: [],
+		};
+	}
+	return out;
 }
 
 export function getFolderState(

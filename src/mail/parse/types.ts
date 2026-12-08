@@ -47,6 +47,18 @@ export interface EmailMetadata {
 	attachments: AttachmentMeta[];
 	truncated: boolean;
 	warnings: string[];
+	/** 稳定会话 ID（sha-256 前 16 hex）；parseEmail 写入。 */
+	thread_id?: string;
+	/** 去掉 Re:/Fwd:/回复:/转发: 前缀后的会话主题；parseEmail 写入。 */
+	thread_subject?: string;
+	/** 以下结构化字段由 renderEmail 从模板抽取结果写入，抽不到则不出现。 */
+	merchant?: string;
+	amount?: string;
+	currency?: string;
+	order_id?: string;
+	tracking_no?: string;
+	due_date?: string;
+	invoice_no?: string;
 }
 
 export interface ParsedEmail {

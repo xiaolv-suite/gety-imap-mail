@@ -79824,10 +79824,116 @@ function normalizeState(raw) {
       } : {}
     };
   }
+  const diagnostics = normalizeDiagnostics(value.diagnostics);
+  const otpNoise = normalizeOtpNoise(value.otpNoise);
+  const threads = normalizeThreads(value.threads);
   return {
     v: STATE_VERSION,
-    folders
+    folders,
+    ...diagnostics ? {
+      diagnostics
+    } : {},
+    ...otpNoise ? {
+      otpNoise
+    } : {},
+    ...threads ? {
+      threads
+    } : {}
   };
+}
+function normalizeDiagnostics(raw) {
+  if (!raw || typeof raw !== "object") return void 0;
+  const value = raw;
+  const accountsRaw = value.accounts;
+  if (!accountsRaw || typeof accountsRaw !== "object") return void 0;
+  const accounts = {};
+  for (const [key2, accountRaw] of Object.entries(accountsRaw)) {
+    if (!accountRaw || typeof accountRaw !== "object") continue;
+    const account = accountRaw;
+    const foldersRaw = account.folders;
+    const folders = {};
+    if (foldersRaw && typeof foldersRaw === "object") {
+      for (const [folder, folderRaw] of Object.entries(foldersRaw)) {
+        if (!folderRaw || typeof folderRaw !== "object") continue;
+        const item = folderRaw;
+        folders[folder] = {
+          ...typeof item.lastSuccessAt === "string" ? {
+            lastSuccessAt: item.lastSuccessAt
+          } : {},
+          ...typeof item.lastError === "string" ? {
+            lastError: item.lastError
+          } : {},
+          ...typeof item.uidValidity === "string" ? {
+            uidValidity: item.uidValidity
+          } : {},
+          ...typeof item.lastUid === "number" ? {
+            lastUid: item.lastUid
+          } : {},
+          ...typeof item.newThisRound === "number" ? {
+            newThisRound: item.newThisRound
+          } : {},
+          ...typeof item.backfillRemaining === "number" ? {
+            backfillRemaining: item.backfillRemaining
+          } : {},
+          ...typeof item.totalIndexed === "number" ? {
+            totalIndexed: item.totalIndexed
+          } : {}
+        };
+      }
+    }
+    accounts[key2] = {
+      slot: toUid(account.slot),
+      username: String(account.username ?? ""),
+      host: String(account.host ?? ""),
+      ...typeof account.lastError === "string" ? {
+        lastError: account.lastError
+      } : {},
+      folders
+    };
+  }
+  return {
+    ...typeof value.updatedAt === "string" ? {
+      updatedAt: value.updatedAt
+    } : {},
+    ...typeof value.signature === "string" ? {
+      signature: value.signature
+    } : {},
+    accounts
+  };
+}
+function normalizeOtpNoise(raw) {
+  if (!Array.isArray(raw)) return void 0;
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const value = item;
+    if (typeof value.id !== "string" || !value.id) continue;
+    if (typeof value.emittedAt !== "string") continue;
+    out.push({
+      id: value.id,
+      emittedAt: value.emittedAt,
+      ...typeof value.deletedAt === "string" ? {
+        deletedAt: value.deletedAt
+      } : {}
+    });
+  }
+  return out;
+}
+function normalizeThreads(raw) {
+  if (!raw || typeof raw !== "object") return void 0;
+  const out = {};
+  for (const [id, item] of Object.entries(raw)) {
+    if (!item || typeof item !== "object") continue;
+    const value = item;
+    if (typeof value.subject !== "string" || typeof value.lastDate !== "string") continue;
+    out[id] = {
+      subject: value.subject,
+      count: toUid(value.count),
+      lastDate: value.lastDate,
+      ids: Array.isArray(value.ids) ? value.ids.filter((item2) => typeof item2 === "string") : []
+    };
+  }
+  return out;
 }
 function getFolderState(state, folder) {
   return state.folders[folderKey(folder)];
@@ -99477,10 +99583,10 @@ function renderTable(node) {
     ...node.querySelectorAll("tr")
   ].map((tr2) => [
     ...tr2.children
-  ].filter((cell) => [
+  ].filter((cell2) => [
     "td",
     "th"
-  ].includes(String(cell.tagName).toLowerCase())).map((cell) => childrenInline(cell).replace(/\|/g, "\\|"))).filter((row) => row.length > 0);
+  ].includes(String(cell2.tagName).toLowerCase())).map((cell2) => childrenInline(cell2).replace(/\|/g, "\\|"))).filter((row) => row.length > 0);
   if (rows.length === 0) return "";
   const width = Math.max(...rows.map((row) => row.length));
   const normalized = rows.map((row) => [
@@ -99597,6 +99703,57 @@ function htmlToMarkdown(html, options = {}) {
     markdown,
     imagesStripped,
     warnings
+  };
+}
+
+// src/mail/parse/thread.ts
+var SUBJECT_PREFIX = /^\s*(?:re|fwd|fw|回复|答复|转发|轉寄)\s*[:：]\s*/i;
+function stripThreadSubjectPrefixes(subject) {
+  let value = String(subject ?? "").replace(/\s+/g, " ").trim();
+  while (true) {
+    const next = value.replace(SUBJECT_PREFIX, "").trim();
+    if (next === value) return value;
+    value = next;
+  }
+}
+function normalizeMessageID(value) {
+  return String(value ?? "").trim().replace(/^<+/, "").replace(/>+$/, "").replace(/\s+/g, "").toLowerCase();
+}
+function domainOf(address) {
+  const value = String(address ?? "").trim().toLowerCase();
+  const at2 = value.lastIndexOf("@");
+  return at2 >= 0 ? value.slice(at2 + 1).trim() : "";
+}
+async function sha256Hex16(value) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest).slice(0, 8)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+function rootMessageID(input) {
+  for (const raw of input.references ?? []) {
+    for (const part of String(raw ?? "").split(/\s+/)) {
+      const id = normalizeMessageID(part);
+      if (id) return id;
+    }
+  }
+  const replyTo = normalizeMessageID(input.inReplyTo);
+  if (replyTo) return replyTo;
+  const own = normalizeMessageID(input.messageId);
+  return own || void 0;
+}
+async function buildThreadMetadata(input) {
+  const threadSubject = stripThreadSubjectPrefixes(input.subject).slice(0, 200);
+  const root = rootMessageID(input);
+  const account = String(input.accountId ?? "").trim();
+  const scope = `account:${account}`;
+  const seed = root ? `${scope}
+id:${root}` : `${scope}
+subject:${threadSubject.toLowerCase()}
+${domainOf(input.fromAddress)}`;
+  return {
+    thread_id: await sha256Hex16(seed),
+    ...threadSubject ? {
+      thread_subject: threadSubject
+    } : {}
   };
 }
 
@@ -99736,6 +99893,15 @@ async function parseEmail(raw, ctx = {}) {
   const date = toIsoDate(email.date ?? void 0);
   const uidValidity = ctx.uidValidity === void 0 ? void 0 : String(ctx.uidValidity);
   if (!email.messageId) warnings.push("missing-message-id");
+  const references = normalizeReferences(email.references);
+  const thread = await buildThreadMetadata({
+    messageId: email.messageId ?? void 0,
+    inReplyTo: email.inReplyTo ?? void 0,
+    references,
+    subject,
+    fromAddress: from?.address,
+    accountId: ctx.accountId
+  });
   const metadata = {
     ...email.messageId ? {
       message_id: email.messageId
@@ -99743,7 +99909,7 @@ async function parseEmail(raw, ctx = {}) {
     ...email.inReplyTo ? {
       in_reply_to: email.inReplyTo
     } : {},
-    references: normalizeReferences(email.references),
+    references,
     ...from ? {
       from
     } : {},
@@ -99772,7 +99938,11 @@ async function parseEmail(raw, ctx = {}) {
     truncated: truncated.truncated,
     warnings: [
       ...new Set(warnings)
-    ]
+    ],
+    thread_id: thread.thread_id,
+    ...thread.thread_subject ? {
+      thread_subject: thread.thread_subject
+    } : {}
   };
   return {
     title: buildEmailTitle(subject, from, date),
@@ -99972,13 +100142,13 @@ function isTableLine(line) {
   return /^\s*\|.*\|\s*$/.test(line);
 }
 function splitCells(line) {
-  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell2) => cell2.trim());
 }
 function isSeparator(cells) {
-  return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell.trim()));
+  return cells.length > 0 && cells.every((cell2) => /^:?-{3,}:?$/.test(cell2.trim()));
 }
-function meaningful(cell) {
-  return Boolean((cell ?? "").replace(/[*_`\s]/g, ""));
+function meaningful(cell2) {
+  return Boolean((cell2 ?? "").replace(/[*_`\s]/g, ""));
 }
 function cleanTableBlock(lines, mode) {
   const rows = lines.map(splitCells);
@@ -100307,7 +100477,7 @@ function dateOf(parsed) {
   const value = parsed.metadata.date ?? "";
   return DATE_ONLY.test(value) ? value.slice(0, 10) : "\u672A\u77E5\u65E5\u671F";
 }
-function domainOf(parsed) {
+function domainOf2(parsed) {
   const address = parsed.metadata.from?.address ?? "";
   return (address.split("@")[1] ?? "").replace(/^mail\./i, "");
 }
@@ -100338,7 +100508,7 @@ var DOMAIN_NAMES = [
   ]
 ];
 function domainDisplay(parsed) {
-  const domain = domainOf(parsed);
+  const domain = domainOf2(parsed);
   for (const [pattern, name] of DOMAIN_NAMES) {
     if (pattern.test(domain)) return name;
   }
@@ -100786,6 +100956,83 @@ function renderGeneric(parsed) {
     content: compose("\u90AE\u4EF6", source, fields, text)
   };
 }
+function numericAmount(value) {
+  if (!value) return void 0;
+  const digits = value.replace(/[^\d.-]/g, "");
+  return /\d/.test(digits) ? digits : void 0;
+}
+function currencyOf(value) {
+  if (!value) return void 0;
+  if (/^HK\$/i.test(value)) return "HKD";
+  if (/^US\$/i.test(value)) return "USD";
+  if (/^[¥￥]/.test(value) || /(?:CNY|RMB|元)\s*$/i.test(value)) {
+    return "CNY";
+  }
+  if (/^€/.test(value)) return "EUR";
+  if (/^£/.test(value)) return "GBP";
+  if (/^\$/.test(value)) return "USD";
+  return void 0;
+}
+function pickStructuredAmount(text, parsed, category) {
+  let value;
+  if (category === "invoice") {
+    value = pickInvoiceAmount(text, parsed);
+  } else if (category === "bill") {
+    value = pickLabeledMoney(text, "\u672C\u671F\u5E94\u8FD8(?:\u91D1\u989D)?|\u5E94\u8FD8\u91D1\u989D|\u672C\u671F\u8D26\u5355\u91D1\u989D|total\\s*due|amount\\s*due|current\\s*balance|new\\s*balance") ?? pickAnyMoney(text);
+  } else {
+    value = pickLabeledMoney(text, "\u8BA2\u5355\u91D1\u989D|\u5B9E\u4ED8\u91D1\u989D|\u652F\u4ED8\u91D1\u989D|\u4ED8\u6B3E\u91D1\u989D|\u7EED\u8D39\u91D1\u989D|\u8BA2\u9605\u91D1\u989D|\u7968\u4EF7|\u91D1\u989D|total|amount");
+  }
+  return value && moneyValue(value) !== 0 ? value : void 0;
+}
+function pickStructuredOrderNo(text) {
+  return text.match(/(?:订单号|订单编号|交易号|order\s*(?:#|no\.?|number))[:：\s#]*([A-Z0-9-]{4,})/i)?.[1];
+}
+function pickStructuredTrackingNo(text, category) {
+  const specific = text.match(/(?:快递单号|运单号|物流单号|包裹单号|tracking\s*(?:#|no\.?|number))[:：\s]*([A-Z0-9][A-Z0-9-]{5,})/i);
+  if (specific?.[1]) return specific[1];
+  if (category !== "notification" && category !== "other") return void 0;
+  const generic = text.match(/单号[:：\s]*([A-Z0-9][A-Z0-9-]{5,})/i);
+  if (!generic?.[1]) return void 0;
+  const index = generic.index ?? 0;
+  const prefix = text.slice(Math.max(0, index - 1), index);
+  if (prefix === "\u8BA2" || prefix === "\u8D26" || prefix === "\u5DE5") {
+    return void 0;
+  }
+  return generic[1];
+}
+function pickStructuredDueDate(text) {
+  const due = pickDueDate(text);
+  if (due) return due;
+  const renewal = text.match(/(?:下次续费日|续费日期|下次扣费日|renewal\s*date|next\s*billing\s*date)[:：\s]*([^\n|]{4,48})/i);
+  if (!renewal) return void 0;
+  const date = pickDateLike(renewal[1]);
+  return date ? formatDate(date) : void 0;
+}
+function extractStructuredFields(parsed, category) {
+  const text = redactSensitive(`${parsed.metadata.subject}
+${parsed.content}`).text;
+  const out = {};
+  const merchant = category === "invoice" ? pickInvoiceIssuer(text, parsed) : sourceOf(parsed);
+  if (merchant && merchant !== "\u672A\u77E5\u53D1\u4EF6\u4EBA") {
+    out.merchant = clamp(merchant, 60);
+  }
+  const amount = pickStructuredAmount(text, parsed, category);
+  const amountDigits = numericAmount(amount);
+  if (amountDigits) {
+    out.amount = amountDigits;
+    const currency = currencyOf(amount);
+    if (currency) out.currency = currency;
+  }
+  const orderID = pickStructuredOrderNo(text);
+  if (orderID) out.order_id = orderID;
+  const trackingNo = pickStructuredTrackingNo(text, category);
+  if (trackingNo) out.tracking_no = trackingNo;
+  const dueDate = pickStructuredDueDate(text);
+  if (dueDate) out.due_date = dueDate;
+  const invoiceNo = pickInvoiceNo(text);
+  if (invoiceNo) out.invoice_no = invoiceNo;
+  return out;
+}
 var RENDERERS = {
   bill: renderBill,
   invoice: renderInvoice,
@@ -100813,6 +101060,8 @@ function renderEmail(parsed) {
   const rendered = renderTemplate(classification.category, parsed);
   const contentWithImages = classification.category === "personal" || classification.category === "other" ? rendered.content : rendered.content.replace(/\[图片(?::[^\]]*)?\]/g, "");
   const lowHint = categoryHintFor(classification);
+  const structured = extractStructuredFields(parsed, classification.category);
+  const threadSubject = parsed.metadata.thread_subject === void 0 ? void 0 : classification.category === "otp" ? "\u9A8C\u8BC1\u7801\u90AE\u4EF6" : redactSensitive(parsed.metadata.thread_subject).text.trim();
   return {
     ...rendered,
     title: sanitizeEmailTitle(rendered.title, classification.category),
@@ -100822,7 +101071,11 @@ ${contentWithImages}` : contentWithImages,
     metadata: {
       ...parsed.metadata,
       subject: sanitizeEmailSubject(parsed.metadata.subject, classification.category),
+      ...threadSubject !== void 0 ? {
+        thread_subject: threadSubject
+      } : {},
       category: classification.category,
+      ...structured,
       category_confidence: classification.confidence,
       ...classification.confidence === "low" ? {
         category_score: classification.score,
@@ -109786,8 +110039,8 @@ function buf_array() {
     _bufs: bufs
   };
 }
-function shift_cell_xls(cell, tgt, opts) {
-  var out = dup(cell);
+function shift_cell_xls(cell2, tgt, opts) {
+  var out = dup(cell2);
   if (tgt.s) {
     if (out.cRel) out.c += tgt.s.c;
     if (out.rRel) out.r += tgt.s.r;
@@ -109801,8 +110054,8 @@ function shift_cell_xls(cell, tgt, opts) {
   }
   return out;
 }
-function shift_range_xls(cell, range, opts) {
-  var out = dup(cell);
+function shift_range_xls(cell2, range, opts) {
+  var out = dup(cell2);
   out.s = shift_cell_xls(out.s, range.s, opts);
   out.e = shift_cell_xls(out.e, range.s, opts);
   return out;
@@ -109878,11 +110131,11 @@ function decode_cell(cstr) {
     r: R2 - 1
   };
 }
-function encode_cell(cell) {
-  var col = cell.c + 1;
+function encode_cell(cell2) {
+  var col = cell2.c + 1;
   var s2 = "";
   for (; col; col = (col - 1) / 26 | 0) s2 = String.fromCharCode((col - 1) % 26 + 65) + s2;
-  return s2 + (cell.r + 1);
+  return s2 + (cell2.r + 1);
 }
 function decode_range(range) {
   var idx = range.indexOf(":");
@@ -109944,25 +110197,25 @@ function safe_decode_range(range) {
   o2.e.r = --idx;
   return o2;
 }
-function safe_format_cell(cell, v2) {
-  var q2 = cell.t == "d" && v2 instanceof Date;
-  if (cell.z != null) try {
-    return cell.w = SSF_format(cell.z, q2 ? datenum(v2) : v2);
+function safe_format_cell(cell2, v2) {
+  var q2 = cell2.t == "d" && v2 instanceof Date;
+  if (cell2.z != null) try {
+    return cell2.w = SSF_format(cell2.z, q2 ? datenum(v2) : v2);
   } catch (e2) {
   }
   try {
-    return cell.w = SSF_format((cell.XF || {}).numFmtId || (q2 ? 14 : 0), q2 ? datenum(v2) : v2);
+    return cell2.w = SSF_format((cell2.XF || {}).numFmtId || (q2 ? 14 : 0), q2 ? datenum(v2) : v2);
   } catch (e2) {
     return "" + v2;
   }
 }
-function format_cell(cell, v2, o2) {
-  if (cell == null || cell.t == null || cell.t == "z") return "";
-  if (cell.w !== void 0) return cell.w;
-  if (cell.t == "d" && !cell.z && o2 && o2.dateNF) cell.z = o2.dateNF;
-  if (cell.t == "e") return BErr[cell.v] || cell.v;
-  if (v2 == void 0) return safe_format_cell(cell, cell.v);
-  return safe_format_cell(cell, v2);
+function format_cell(cell2, v2, o2) {
+  if (cell2 == null || cell2.t == null || cell2.t == "z") return "";
+  if (cell2.w !== void 0) return cell2.w;
+  if (cell2.t == "d" && !cell2.z && o2 && o2.dateNF) cell2.z = o2.dateNF;
+  if (cell2.t == "e") return BErr[cell2.v] || cell2.v;
+  if (v2 == void 0) return safe_format_cell(cell2, cell2.v);
+  return safe_format_cell(cell2, v2);
 }
 function sheet_to_workbook(sheet, opts) {
   var n2 = opts && opts.sheet ? opts.sheet : "Sheet1";
@@ -110013,7 +110266,7 @@ function sheet_add_aoa(_ws, data, opts) {
     if (!Array.isArray(data[R2])) throw new Error("aoa_to_sheet expects an array of arrays");
     for (var C2 = 0; C2 != data[R2].length; ++C2) {
       if (typeof data[R2][C2] === "undefined") continue;
-      var cell = {
+      var cell2 = {
         v: data[R2][C2]
       };
       var __R = _R + R2, __C = _C + C2;
@@ -110021,44 +110274,44 @@ function sheet_add_aoa(_ws, data, opts) {
       if (range.s.c > __C) range.s.c = __C;
       if (range.e.r < __R) range.e.r = __R;
       if (range.e.c < __C) range.e.c = __C;
-      if (data[R2][C2] && typeof data[R2][C2] === "object" && !Array.isArray(data[R2][C2]) && !(data[R2][C2] instanceof Date)) cell = data[R2][C2];
+      if (data[R2][C2] && typeof data[R2][C2] === "object" && !Array.isArray(data[R2][C2]) && !(data[R2][C2] instanceof Date)) cell2 = data[R2][C2];
       else {
-        if (Array.isArray(cell.v)) {
-          cell.f = data[R2][C2][1];
-          cell.v = cell.v[0];
+        if (Array.isArray(cell2.v)) {
+          cell2.f = data[R2][C2][1];
+          cell2.v = cell2.v[0];
         }
-        if (cell.v === null) {
-          if (cell.f) cell.t = "n";
+        if (cell2.v === null) {
+          if (cell2.f) cell2.t = "n";
           else if (o2.nullError) {
-            cell.t = "e";
-            cell.v = 0;
+            cell2.t = "e";
+            cell2.v = 0;
           } else if (!o2.sheetStubs) continue;
-          else cell.t = "z";
-        } else if (typeof cell.v === "number") cell.t = "n";
-        else if (typeof cell.v === "boolean") cell.t = "b";
-        else if (cell.v instanceof Date) {
-          cell.z = o2.dateNF || table_fmt[14];
+          else cell2.t = "z";
+        } else if (typeof cell2.v === "number") cell2.t = "n";
+        else if (typeof cell2.v === "boolean") cell2.t = "b";
+        else if (cell2.v instanceof Date) {
+          cell2.z = o2.dateNF || table_fmt[14];
           if (o2.cellDates) {
-            cell.t = "d";
-            cell.w = SSF_format(cell.z, datenum(cell.v));
+            cell2.t = "d";
+            cell2.w = SSF_format(cell2.z, datenum(cell2.v));
           } else {
-            cell.t = "n";
-            cell.v = datenum(cell.v);
-            cell.w = SSF_format(cell.z, cell.v);
+            cell2.t = "n";
+            cell2.v = datenum(cell2.v);
+            cell2.w = SSF_format(cell2.z, cell2.v);
           }
-        } else cell.t = "s";
+        } else cell2.t = "s";
       }
       if (dense) {
         if (!ws2[__R]) ws2[__R] = [];
-        if (ws2[__R][__C] && ws2[__R][__C].z) cell.z = ws2[__R][__C].z;
-        ws2[__R][__C] = cell;
+        if (ws2[__R][__C] && ws2[__R][__C].z) cell2.z = ws2[__R][__C].z;
+        ws2[__R][__C] = cell2;
       } else {
         var cell_ref = encode_cell({
           c: __C,
           r: __R
         });
-        if (ws2[cell_ref] && ws2[cell_ref].z) cell.z = ws2[cell_ref].z;
-        ws2[cell_ref] = cell;
+        if (ws2[cell_ref] && ws2[cell_ref].z) cell2.z = ws2[cell_ref].z;
+        ws2[cell_ref] = cell2;
       }
     }
   }
@@ -110147,15 +110400,15 @@ function parse_RkNumber(data) {
   return fX100 ? RK / 100 : RK;
 }
 function parse_RfX(data) {
-  var cell = {
+  var cell2 = {
     s: {},
     e: {}
   };
-  cell.s.r = data.read_shift(4);
-  cell.e.r = data.read_shift(4);
-  cell.s.c = data.read_shift(4);
-  cell.e.c = data.read_shift(4);
-  return cell;
+  cell2.s.r = data.read_shift(4);
+  cell2.e.r = data.read_shift(4);
+  cell2.s.c = data.read_shift(4);
+  cell2.e.c = data.read_shift(4);
+  return cell2;
 }
 var parse_UncheckedRfX = parse_RfX;
 function parse_Xnum(data) {
@@ -112256,18 +112509,18 @@ function parse_Font(blob, length, opts) {
   return o2;
 }
 function parse_LabelSst(blob) {
-  var cell = parse_XLSCell(blob);
-  cell.isst = blob.read_shift(4);
-  return cell;
+  var cell2 = parse_XLSCell(blob);
+  cell2.isst = blob.read_shift(4);
+  return cell2;
 }
 function parse_Label(blob, length, opts) {
   if (opts.biffguess && opts.biff == 2) opts.biff = 5;
   var target = blob.l + length;
-  var cell = parse_XLSCell(blob, 6);
+  var cell2 = parse_XLSCell(blob, 6);
   if (opts.biff == 2) blob.l++;
   var str = parse_XLUnicodeString(blob, target - blob.l, opts);
-  cell.val = str;
-  return cell;
+  cell2.val = str;
+  return cell2;
 }
 function parse_Format(blob, length, opts) {
   var numFmtId = blob.read_shift(2);
@@ -112393,19 +112646,19 @@ function parse_Guts(blob) {
   return out;
 }
 function parse_BoolErr(blob, length, opts) {
-  var cell = parse_XLSCell(blob, 6);
+  var cell2 = parse_XLSCell(blob, 6);
   if (opts.biff == 2 || length == 9) ++blob.l;
   var val = parse_Bes(blob, 2);
-  cell.val = val;
-  cell.t = val === true || val === false ? "b" : "e";
-  return cell;
+  cell2.val = val;
+  cell2.t = val === true || val === false ? "b" : "e";
+  return cell2;
 }
 function parse_Number(blob, length, opts) {
   if (opts.biffguess && opts.biff == 2) opts.biff = 5;
-  var cell = parse_XLSCell(blob, 6);
+  var cell2 = parse_XLSCell(blob, 6);
   var xnum = parse_Xnum(blob, 8);
-  cell.val = xnum;
-  return cell;
+  cell2.val = xnum;
+  return cell2;
 }
 var parse_XLHeaderFooter = parse_OptXLUnicodeString;
 function parse_SupBook(blob, length, opts) {
@@ -112791,28 +113044,28 @@ function parse_ImData(blob) {
 }
 function parse_BIFF2STR(blob, length, opts) {
   if (opts.biffguess && opts.biff == 5) opts.biff = 2;
-  var cell = parse_XLSCell(blob, 6);
+  var cell2 = parse_XLSCell(blob, 6);
   ++blob.l;
   var str = parse_XLUnicodeString2(blob, length - 7, opts);
-  cell.t = "str";
-  cell.val = str;
-  return cell;
+  cell2.t = "str";
+  cell2.val = str;
+  return cell2;
 }
 function parse_BIFF2NUM(blob) {
-  var cell = parse_XLSCell(blob, 6);
+  var cell2 = parse_XLSCell(blob, 6);
   ++blob.l;
   var num = parse_Xnum(blob, 8);
-  cell.t = "n";
-  cell.val = num;
-  return cell;
+  cell2.t = "n";
+  cell2.val = num;
+  return cell2;
 }
 function parse_BIFF2INT(blob) {
-  var cell = parse_XLSCell(blob, 6);
+  var cell2 = parse_XLSCell(blob, 6);
   ++blob.l;
   var num = blob.read_shift(2);
-  cell.t = "n";
-  cell.val = num;
-  return cell;
+  cell2.t = "n";
+  cell2.val = num;
+  return cell2;
 }
 function parse_BIFF2STRING(blob) {
   var cch = blob.read_shift(1);
@@ -112832,13 +113085,13 @@ function parse_BIFF2FONTXTRA(blob, length) {
 }
 function parse_RString(blob, length, opts) {
   var end = blob.l + length;
-  var cell = parse_XLSCell(blob, 6);
+  var cell2 = parse_XLSCell(blob, 6);
   var cch = blob.read_shift(2);
   var str = parse_XLUnicodeStringNoCch(blob, cch, opts);
   blob.l = end;
-  cell.t = "str";
-  cell.val = str;
-  return cell;
+  cell2.t = "str";
+  cell2.val = str;
+  return cell2;
 }
 var DBF_SUPPORTED_VERSIONS = [
   2,
@@ -113752,27 +114005,27 @@ var SYLK = /* @__PURE__ */ function() {
   function sylk_to_workbook(d2, opts) {
     return sheet_to_workbook(sylk_to_sheet(d2, opts), opts);
   }
-  function write_ws_cell_sylk(cell, ws2, R2, C2) {
+  function write_ws_cell_sylk(cell2, ws2, R2, C2) {
     var o2 = "C;Y" + (R2 + 1) + ";X" + (C2 + 1) + ";K";
-    switch (cell.t) {
+    switch (cell2.t) {
       case "n":
-        o2 += cell.v || 0;
-        if (cell.f && !cell.F) o2 += ";E" + a1_to_rc(cell.f, {
+        o2 += cell2.v || 0;
+        if (cell2.f && !cell2.F) o2 += ";E" + a1_to_rc(cell2.f, {
           r: R2,
           c: C2
         });
         break;
       case "b":
-        o2 += cell.v ? "TRUE" : "FALSE";
+        o2 += cell2.v ? "TRUE" : "FALSE";
         break;
       case "e":
-        o2 += cell.w || cell.v;
+        o2 += cell2.w || cell2.v;
         break;
       case "d":
-        o2 += '"' + (cell.w || cell.v) + '"';
+        o2 += '"' + (cell2.w || cell2.v) + '"';
         break;
       case "s":
-        o2 += '"' + cell.v.replace(/"/g, "").replace(/;/g, ";;") + '"';
+        o2 += '"' + cell2.v.replace(/"/g, "").replace(/;/g, ";;") + '"';
         break;
     }
     return o2;
@@ -113802,7 +114055,7 @@ var SYLK = /* @__PURE__ */ function() {
     var preamble = [
       "ID;PWXL;N;E"
     ], o2 = [];
-    var r2 = safe_decode_range(ws2["!ref"]), cell;
+    var r2 = safe_decode_range(ws2["!ref"]), cell2;
     var dense = Array.isArray(ws2);
     var RS = "\r\n";
     preamble.push("P;PGeneral");
@@ -113821,9 +114074,9 @@ var SYLK = /* @__PURE__ */ function() {
           r: R2,
           c: C2
         });
-        cell = dense ? (ws2[R2] || [])[C2] : ws2[coord];
-        if (!cell || cell.v == null && (!cell.f || cell.F)) continue;
-        o2.push(write_ws_cell_sylk(cell, ws2, R2, C2, opts));
+        cell2 = dense ? (ws2[R2] || [])[C2] : ws2[coord];
+        if (!cell2 || cell2.v == null && (!cell2.f || cell2.F)) continue;
+        o2.push(write_ws_cell_sylk(cell2, ws2, R2, C2, opts));
       }
     }
     return preamble.join(RS) + RS + o2.join(RS) + RS + "E" + RS;
@@ -113909,7 +114162,7 @@ var DIF = /* @__PURE__ */ function() {
     };
     return function sheet_to_dif2(ws2) {
       var o2 = [];
-      var r2 = safe_decode_range(ws2["!ref"]), cell;
+      var r2 = safe_decode_range(ws2["!ref"]), cell2;
       var dense = Array.isArray(ws2);
       push_field(o2, "TABLE", 0, 1, "sheetjs");
       push_field(o2, "VECTORS", 0, r2.e.r - r2.s.r + 1, "");
@@ -113922,30 +114175,30 @@ var DIF = /* @__PURE__ */ function() {
             r: R2,
             c: C2
           });
-          cell = dense ? (ws2[R2] || [])[C2] : ws2[coord];
-          if (!cell) {
+          cell2 = dense ? (ws2[R2] || [])[C2] : ws2[coord];
+          if (!cell2) {
             push_value(o2, 1, 0, "");
             continue;
           }
-          switch (cell.t) {
+          switch (cell2.t) {
             case "n":
-              var val = DIF_XL ? cell.w : cell.v;
-              if (!val && cell.v != null) val = cell.v;
+              var val = DIF_XL ? cell2.w : cell2.v;
+              if (!val && cell2.v != null) val = cell2.v;
               if (val == null) {
-                if (DIF_XL && cell.f && !cell.F) push_value(o2, 1, 0, "=" + cell.f);
+                if (DIF_XL && cell2.f && !cell2.F) push_value(o2, 1, 0, "=" + cell2.f);
                 else push_value(o2, 1, 0, "");
               } else push_value(o2, 0, val, "V");
               break;
             case "b":
-              push_value(o2, 0, cell.v ? 1 : 0, cell.v ? "TRUE" : "FALSE");
+              push_value(o2, 0, cell2.v ? 1 : 0, cell2.v ? "TRUE" : "FALSE");
               break;
             case "s":
-              push_value(o2, 1, 0, !DIF_XL || isNaN(cell.v) ? cell.v : '="' + cell.v + '"');
+              push_value(o2, 1, 0, !DIF_XL || isNaN(cell2.v) ? cell2.v : '="' + cell2.v + '"');
               break;
             case "d":
-              if (!cell.w) cell.w = SSF_format(cell.z || table_fmt[14], datenum(parseDate(cell.v)));
-              if (DIF_XL) push_value(o2, 0, cell.w, "V");
-              else push_value(o2, 1, 0, cell.w);
+              if (!cell2.w) cell2.w = SSF_format(cell2.z || table_fmt[14], datenum(parseDate(cell2.v)));
+              if (DIF_XL) push_value(o2, 0, cell2.w, "V");
+              else push_value(o2, 1, 0, cell2.w);
               break;
             default:
               push_value(o2, 1, 0, "");
@@ -114032,7 +114285,7 @@ var ETH = /* @__PURE__ */ function() {
   var end = "--SocialCalcSpreadsheetControlSave--";
   function sheet_to_eth_data(ws2) {
     if (!ws2 || !ws2["!ref"]) return "";
-    var o2 = [], oo2 = [], cell, coord = "";
+    var o2 = [], oo2 = [], cell2, coord = "";
     var r2 = decode_range(ws2["!ref"]);
     var dense = Array.isArray(ws2);
     for (var R2 = r2.s.r; R2 <= r2.e.r; ++R2) {
@@ -114041,41 +114294,41 @@ var ETH = /* @__PURE__ */ function() {
           r: R2,
           c: C2
         });
-        cell = dense ? (ws2[R2] || [])[C2] : ws2[coord];
-        if (!cell || cell.v == null || cell.t === "z") continue;
+        cell2 = dense ? (ws2[R2] || [])[C2] : ws2[coord];
+        if (!cell2 || cell2.v == null || cell2.t === "z") continue;
         oo2 = [
           "cell",
           coord,
           "t"
         ];
-        switch (cell.t) {
+        switch (cell2.t) {
           case "s":
           case "str":
-            oo2.push(encode(cell.v));
+            oo2.push(encode(cell2.v));
             break;
           case "n":
-            if (!cell.f) {
+            if (!cell2.f) {
               oo2[2] = "v";
-              oo2[3] = cell.v;
+              oo2[3] = cell2.v;
             } else {
               oo2[2] = "vtf";
               oo2[3] = "n";
-              oo2[4] = cell.v;
-              oo2[5] = encode(cell.f);
+              oo2[4] = cell2.v;
+              oo2[5] = encode(cell2.f);
             }
             break;
           case "b":
-            oo2[2] = "vt" + (cell.f ? "f" : "c");
+            oo2[2] = "vt" + (cell2.f ? "f" : "c");
             oo2[3] = "nl";
-            oo2[4] = cell.v ? "1" : "0";
-            oo2[5] = encode(cell.f || (cell.v ? "TRUE" : "FALSE"));
+            oo2[4] = cell2.v ? "1" : "0";
+            oo2[5] = encode(cell2.f || (cell2.v ? "TRUE" : "FALSE"));
             break;
           case "d":
-            var t2 = datenum(parseDate(cell.v));
+            var t2 = datenum(parseDate(cell2.v));
             oo2[2] = "vtc";
             oo2[3] = "nd";
             oo2[4] = "" + t2;
-            oo2[5] = cell.w || SSF_format(cell.z || table_fmt[14], t2);
+            oo2[5] = cell2.w || SSF_format(cell2.z || table_fmt[14], t2);
             break;
           case "e":
             continue;
@@ -114215,64 +114468,64 @@ var PRN = /* @__PURE__ */ function() {
     var _re = o2.dateNF != null ? dateNF_regex(o2.dateNF) : null;
     function finish_cell() {
       var s2 = str.slice(start, end);
-      var cell = {};
+      var cell2 = {};
       if (s2.charAt(0) == '"' && s2.charAt(s2.length - 1) == '"') s2 = s2.slice(1, -1).replace(/""/g, '"');
-      if (s2.length === 0) cell.t = "z";
+      if (s2.length === 0) cell2.t = "z";
       else if (o2.raw) {
-        cell.t = "s";
-        cell.v = s2;
+        cell2.t = "s";
+        cell2.v = s2;
       } else if (s2.trim().length === 0) {
-        cell.t = "s";
-        cell.v = s2;
+        cell2.t = "s";
+        cell2.v = s2;
       } else if (s2.charCodeAt(0) == 61) {
         if (s2.charCodeAt(1) == 34 && s2.charCodeAt(s2.length - 1) == 34) {
-          cell.t = "s";
-          cell.v = s2.slice(2, -1).replace(/""/g, '"');
+          cell2.t = "s";
+          cell2.v = s2.slice(2, -1).replace(/""/g, '"');
         } else if (fuzzyfmla(s2)) {
-          cell.t = "n";
-          cell.f = s2.slice(1);
+          cell2.t = "n";
+          cell2.f = s2.slice(1);
         } else {
-          cell.t = "s";
-          cell.v = s2;
+          cell2.t = "s";
+          cell2.v = s2;
         }
       } else if (s2 == "TRUE") {
-        cell.t = "b";
-        cell.v = true;
+        cell2.t = "b";
+        cell2.v = true;
       } else if (s2 == "FALSE") {
-        cell.t = "b";
-        cell.v = false;
+        cell2.t = "b";
+        cell2.v = false;
       } else if (!isNaN(v2 = fuzzynum(s2))) {
-        cell.t = "n";
-        if (o2.cellText !== false) cell.w = s2;
-        cell.v = v2;
+        cell2.t = "n";
+        if (o2.cellText !== false) cell2.w = s2;
+        cell2.v = v2;
       } else if (!isNaN(fuzzydate(s2).getDate()) || _re && s2.match(_re)) {
-        cell.z = o2.dateNF || table_fmt[14];
+        cell2.z = o2.dateNF || table_fmt[14];
         var k2 = 0;
         if (_re && s2.match(_re)) {
           s2 = dateNF_fix(s2, o2.dateNF, s2.match(_re) || []);
           k2 = 1;
         }
         if (o2.cellDates) {
-          cell.t = "d";
-          cell.v = parseDate(s2, k2);
+          cell2.t = "d";
+          cell2.v = parseDate(s2, k2);
         } else {
-          cell.t = "n";
-          cell.v = datenum(parseDate(s2, k2));
+          cell2.t = "n";
+          cell2.v = datenum(parseDate(s2, k2));
         }
-        if (o2.cellText !== false) cell.w = SSF_format(cell.z, cell.v instanceof Date ? datenum(cell.v) : cell.v);
-        if (!o2.cellNF) delete cell.z;
+        if (o2.cellText !== false) cell2.w = SSF_format(cell2.z, cell2.v instanceof Date ? datenum(cell2.v) : cell2.v);
+        if (!o2.cellNF) delete cell2.z;
       } else {
-        cell.t = "s";
-        cell.v = s2;
+        cell2.t = "s";
+        cell2.v = s2;
       }
-      if (cell.t == "z") {
+      if (cell2.t == "z") {
       } else if (o2.dense) {
         if (!ws2[R2]) ws2[R2] = [];
-        ws2[R2][C2] = cell;
+        ws2[R2][C2] = cell2;
       } else ws2[encode_cell({
         c: C2,
         r: R2
-      })] = cell;
+      })] = cell2;
       start = end + 1;
       startcc = str.charCodeAt(start);
       if (range.e.c < C2) range.e.c = C2;
@@ -114346,7 +114599,7 @@ var PRN = /* @__PURE__ */ function() {
   }
   function sheet_to_prn(ws2) {
     var o2 = [];
-    var r2 = safe_decode_range(ws2["!ref"]), cell;
+    var r2 = safe_decode_range(ws2["!ref"]), cell2;
     var dense = Array.isArray(ws2);
     for (var R2 = r2.s.r; R2 <= r2.e.r; ++R2) {
       var oo2 = [];
@@ -114355,12 +114608,12 @@ var PRN = /* @__PURE__ */ function() {
           r: R2,
           c: C2
         });
-        cell = dense ? (ws2[R2] || [])[C2] : ws2[coord];
-        if (!cell || cell.v == null) {
+        cell2 = dense ? (ws2[R2] || [])[C2] : ws2[coord];
+        if (!cell2 || cell2.v == null) {
           oo2.push("          ");
           continue;
         }
-        var w2 = (cell.w || (format_cell(cell), cell.w) || "").slice(0, 10);
+        var w2 = (cell2.w || (format_cell(cell2), cell2.w) || "").slice(0, 10);
         while (w2.length < 10) w2 += " ";
         oo2.push(w2 + (C2 === 0 ? " " : ""));
       }
@@ -114612,13 +114865,13 @@ var WK_ = /* @__PURE__ */ function() {
       for (var C2 = range.s.c; C2 <= range.e.c; ++C2) {
         if (R2 === range.s.r) cols[C2] = encode_col(C2);
         var ref = cols[C2] + rr2;
-        var cell = dense ? (ws2[R2] || [])[C2] : ws2[ref];
-        if (!cell || cell.t == "z") continue;
-        if (cell.t == "n") {
-          if ((cell.v | 0) == cell.v && cell.v >= -32768 && cell.v <= 32767) write_biff_rec(ba2, 13, write_INTEGER(R2, C2, cell.v));
-          else write_biff_rec(ba2, 14, write_NUMBER(R2, C2, cell.v));
+        var cell2 = dense ? (ws2[R2] || [])[C2] : ws2[ref];
+        if (!cell2 || cell2.t == "z") continue;
+        if (cell2.t == "n") {
+          if ((cell2.v | 0) == cell2.v && cell2.v >= -32768 && cell2.v <= 32767) write_biff_rec(ba2, 13, write_INTEGER(R2, C2, cell2.v));
+          else write_biff_rec(ba2, 14, write_NUMBER(R2, C2, cell2.v));
         } else {
-          var str = format_cell(cell);
+          var str = format_cell(cell2);
           write_biff_rec(ba2, 15, write_LABEL(R2, C2, str.slice(0, 239)));
         }
       }
@@ -114646,12 +114899,12 @@ var WK_ = /* @__PURE__ */ function() {
         for (var C2 = range.s.c; C2 <= range.e.c; ++C2) {
           if (R2 === range.s.r) cols[C2] = encode_col(C2);
           var ref = cols[C2] + rr2;
-          var cell = dense ? (ws2[R2] || [])[C2] : ws2[ref];
-          if (!cell || cell.t == "z") continue;
-          if (cell.t == "n") {
-            write_biff_rec(ba2, 23, write_NUMBER_17(R2, C2, wsidx, cell.v));
+          var cell2 = dense ? (ws2[R2] || [])[C2] : ws2[ref];
+          if (!cell2 || cell2.t == "z") continue;
+          if (cell2.t == "n") {
+            write_biff_rec(ba2, 23, write_NUMBER_17(R2, C2, wsidx, cell2.v));
           } else {
-            var str = format_cell(cell);
+            var str = format_cell(cell2);
             write_biff_rec(ba2, 22, write_LABEL_16(R2, C2, wsidx, str.slice(0, 239)));
           }
         }
@@ -116789,15 +117042,15 @@ var RTF = /* @__PURE__ */ function() {
             if (data[0] == " ") data = data.slice(1);
             ++C2;
             if (data.length) {
-              var cell = {
+              var cell2 = {
                 v: data,
                 t: "s"
               };
-              if (Array.isArray(ws2)) ws2[R2][C2] = cell;
+              if (Array.isArray(ws2)) ws2[R2][C2] = cell2;
               else ws2[encode_cell({
                 r: R2,
                 c: C2
-              })] = cell;
+              })] = cell2;
             }
             break;
         }
@@ -116815,7 +117068,7 @@ var RTF = /* @__PURE__ */ function() {
     var o2 = [
       "{\\rtf1\\ansi"
     ];
-    var r2 = safe_decode_range(ws2["!ref"]), cell;
+    var r2 = safe_decode_range(ws2["!ref"]), cell2;
     var dense = Array.isArray(ws2);
     for (var R2 = r2.s.r; R2 <= r2.e.r; ++R2) {
       o2.push("\\trowd\\trautofit1");
@@ -116826,9 +117079,9 @@ var RTF = /* @__PURE__ */ function() {
           r: R2,
           c: C2
         });
-        cell = dense ? (ws2[R2] || [])[C2] : ws2[coord];
-        if (!cell || cell.v == null && (!cell.f || cell.F)) continue;
-        o2.push(" " + (cell.w || (format_cell(cell), cell.w)));
+        cell2 = dense ? (ws2[R2] || [])[C2] : ws2[coord];
+        if (!cell2 || cell2.v == null && (!cell2.f || cell2.F)) continue;
+        o2.push(" " + (cell2.w || (format_cell(cell2), cell2.w)));
         o2.push("\\cell");
       }
       o2.push("\\pard\\intbl\\row");
@@ -118266,10 +118519,10 @@ function parse_cc_xml(data) {
 function parse_BrtCalcChainItem$(data) {
   var out = {};
   out.i = data.read_shift(4);
-  var cell = {};
-  cell.r = data.read_shift(4);
-  cell.c = data.read_shift(4);
-  out.r = encode_cell(cell);
+  var cell2 = {};
+  cell2.r = data.read_shift(4);
+  cell2.c = data.read_shift(4);
+  out.r = encode_cell(cell2);
   var flags = data.read_shift(1);
   if (flags & 2) out.l = "1";
   if (flags & 8) out.a = "1";
@@ -118363,19 +118616,19 @@ function parse_drawing(data, rels) {
 }
 function sheet_insert_comments(sheet, comments, threaded, people) {
   var dense = Array.isArray(sheet);
-  var cell;
+  var cell2;
   comments.forEach(function(comment) {
     var r2 = decode_cell(comment.ref);
     if (dense) {
       if (!sheet[r2.r]) sheet[r2.r] = [];
-      cell = sheet[r2.r][r2.c];
-    } else cell = sheet[comment.ref];
-    if (!cell) {
-      cell = {
+      cell2 = sheet[r2.r][r2.c];
+    } else cell2 = sheet[comment.ref];
+    if (!cell2) {
+      cell2 = {
         t: "z"
       };
-      if (dense) sheet[r2.r][r2.c] = cell;
-      else sheet[comment.ref] = cell;
+      if (dense) sheet[r2.r][r2.c] = cell2;
+      else sheet[comment.ref] = cell2;
       var range = safe_decode_range(sheet["!ref"] || "BDWGO1000001:A1");
       if (range.s.r > r2.r) range.s.r = r2.r;
       if (range.e.r < r2.r) range.e.r = r2.r;
@@ -118384,7 +118637,7 @@ function sheet_insert_comments(sheet, comments, threaded, people) {
       var encoded = encode_range(range);
       if (encoded !== sheet["!ref"]) sheet["!ref"] = encoded;
     }
-    if (!cell.c) cell.c = [];
+    if (!cell2.c) cell2.c = [];
     var o2 = {
       a: comment.author,
       t: comment.t,
@@ -118392,9 +118645,9 @@ function sheet_insert_comments(sheet, comments, threaded, people) {
       T: threaded
     };
     if (comment.h) o2.h = comment.h;
-    for (var i2 = cell.c.length - 1; i2 >= 0; --i2) {
-      if (!threaded && cell.c[i2].T) return;
-      if (threaded && !cell.c[i2].T) cell.c.splice(i2, 1);
+    for (var i2 = cell2.c.length - 1; i2 >= 0; --i2) {
+      if (!threaded && cell2.c[i2].T) return;
+      if (threaded && !cell2.c[i2].T) cell2.c.splice(i2, 1);
     }
     if (threaded && people) for (i2 = 0; i2 < people.length; ++i2) {
       if (o2.a == people[i2].id) {
@@ -118402,7 +118655,7 @@ function sheet_insert_comments(sheet, comments, threaded, people) {
         break;
       }
     }
-    cell.c.push(o2);
+    cell2.c.push(o2);
   });
 }
 function parse_comments_xml(data, opts) {
@@ -118426,8 +118679,8 @@ function parse_comments_xml(data, opts) {
       ref: y2.ref,
       guid: y2.guid
     };
-    var cell = decode_cell(y2.ref);
-    if (opts.sheetRows && opts.sheetRows <= cell.r) return;
+    var cell2 = decode_cell(y2.ref);
+    if (opts.sheetRows && opts.sheetRows <= cell2.r) return;
     var textMatch = x2.match(/<(?:\w+:)?text>([\s\S]*)<\/(?:\w+:)?text>/);
     var rt2 = !!textMatch && !!textMatch[1] && parse_si(textMatch[1]) || {
       r: "",
@@ -118679,8 +118932,8 @@ function shift_formula_str(f2, delta) {
     return $1 + ($22 == "$" ? $22 + $3 : encode_col(decode_col($3) + delta.c)) + ($4 == "$" ? $4 + $5 : encode_row(decode_row($5) + delta.r));
   });
 }
-function shift_formula_xlsx(f2, range, cell) {
-  var r2 = decode_range(range), s2 = r2.s, c2 = decode_cell(cell);
+function shift_formula_xlsx(f2, range, cell2) {
+  var r2 = decode_range(range), s2 = r2.s, c2 = decode_cell(cell2);
   var delta = {
     r: c2.r - s2.r,
     c: c2.c - s2.c
@@ -119928,7 +120181,7 @@ function get_ixti(supbooks, ixti, opts) {
   var ixtiraw = get_ixti_raw(supbooks, ixti, opts);
   return ixtiraw == "#REF" ? ixtiraw : formula_quote_sheet_name(ixtiraw, opts);
 }
-function stringify_formula(formula, range, cell, supbooks, opts) {
+function stringify_formula(formula, range, cell2, supbooks, opts) {
   var biff = opts && opts.biff || 8;
   var _range = (
     /*range != null ? range :*/
@@ -120028,7 +120281,7 @@ function stringify_formula(formula, range, cell, supbooks, opts) {
         stack.push(encode_cell_xls(c2, biff));
         break;
       case "PtgRefN":
-        c2 = cell ? shift_cell_xls(f2[1][1], cell, opts) : f2[1][1];
+        c2 = cell2 ? shift_cell_xls(f2[1][1], cell2, opts) : f2[1][1];
         stack.push(encode_cell_xls(c2, biff));
         break;
       case "PtgRef3d":
@@ -120072,8 +120325,8 @@ function stringify_formula(formula, range, cell, supbooks, opts) {
         );
         break;
       case "PtgAreaN":
-        r2 = shift_range_xls(f2[1][1], cell ? {
-          s: cell
+        r2 = shift_range_xls(f2[1][1], cell2 ? {
+          s: cell2
         } : _range, opts);
         stack.push(encode_range_xls(r2, opts));
         break;
@@ -120172,8 +120425,8 @@ function stringify_formula(formula, range, cell, supbooks, opts) {
           r: f2[1][0]
         };
         var q2 = {
-          c: cell.c,
-          r: cell.r
+          c: cell2.c,
+          r: cell2.r
         };
         if (supbooks.sharedf[encode_cell(c2)]) {
           var parsedf = supbooks.sharedf[encode_cell(c2)];
@@ -120385,7 +120638,7 @@ function parse_FormulaValue(blob) {
 }
 function parse_Formula(blob, length, opts) {
   var end = blob.l + length;
-  var cell = parse_XLSCell(blob, 6);
+  var cell2 = parse_XLSCell(blob, 6);
   if (opts.biff == 2) ++blob.l;
   var val = parse_FormulaValue(blob, 8);
   var flags = blob.read_shift(1);
@@ -120397,7 +120650,7 @@ function parse_Formula(blob, length, opts) {
   }
   var cbf = parse_XLSCellParsedFormula(blob, end - blob.l, opts);
   return {
-    cell,
+    cell: cell2,
     val: val[0],
     formula: cbf,
     shared: flags >> 3 & 1,
@@ -122092,199 +122345,199 @@ function parse_BrtWsProp(data, length) {
   return z2;
 }
 function parse_BrtCellBlank(data) {
-  var cell = parse_XLSBCell(data);
+  var cell2 = parse_XLSBCell(data);
   return [
-    cell
+    cell2
   ];
 }
 function parse_BrtShortBlank(data) {
-  var cell = parse_XLSBShortCell(data);
+  var cell2 = parse_XLSBShortCell(data);
   return [
-    cell
+    cell2
   ];
 }
 function parse_BrtCellBool(data) {
-  var cell = parse_XLSBCell(data);
+  var cell2 = parse_XLSBCell(data);
   var fBool = data.read_shift(1);
   return [
-    cell,
+    cell2,
     fBool,
     "b"
   ];
 }
 function parse_BrtShortBool(data) {
-  var cell = parse_XLSBShortCell(data);
+  var cell2 = parse_XLSBShortCell(data);
   var fBool = data.read_shift(1);
   return [
-    cell,
+    cell2,
     fBool,
     "b"
   ];
 }
 function parse_BrtCellError(data) {
-  var cell = parse_XLSBCell(data);
+  var cell2 = parse_XLSBCell(data);
   var bError = data.read_shift(1);
   return [
-    cell,
+    cell2,
     bError,
     "e"
   ];
 }
 function parse_BrtShortError(data) {
-  var cell = parse_XLSBShortCell(data);
+  var cell2 = parse_XLSBShortCell(data);
   var bError = data.read_shift(1);
   return [
-    cell,
+    cell2,
     bError,
     "e"
   ];
 }
 function parse_BrtCellIsst(data) {
-  var cell = parse_XLSBCell(data);
+  var cell2 = parse_XLSBCell(data);
   var isst = data.read_shift(4);
   return [
-    cell,
+    cell2,
     isst,
     "s"
   ];
 }
 function parse_BrtShortIsst(data) {
-  var cell = parse_XLSBShortCell(data);
+  var cell2 = parse_XLSBShortCell(data);
   var isst = data.read_shift(4);
   return [
-    cell,
+    cell2,
     isst,
     "s"
   ];
 }
 function parse_BrtCellReal(data) {
-  var cell = parse_XLSBCell(data);
+  var cell2 = parse_XLSBCell(data);
   var value = parse_Xnum(data);
   return [
-    cell,
+    cell2,
     value,
     "n"
   ];
 }
 function parse_BrtShortReal(data) {
-  var cell = parse_XLSBShortCell(data);
+  var cell2 = parse_XLSBShortCell(data);
   var value = parse_Xnum(data);
   return [
-    cell,
+    cell2,
     value,
     "n"
   ];
 }
 function parse_BrtCellRk(data) {
-  var cell = parse_XLSBCell(data);
+  var cell2 = parse_XLSBCell(data);
   var value = parse_RkNumber(data);
   return [
-    cell,
+    cell2,
     value,
     "n"
   ];
 }
 function parse_BrtShortRk(data) {
-  var cell = parse_XLSBShortCell(data);
+  var cell2 = parse_XLSBShortCell(data);
   var value = parse_RkNumber(data);
   return [
-    cell,
+    cell2,
     value,
     "n"
   ];
 }
 function parse_BrtCellRString(data) {
-  var cell = parse_XLSBCell(data);
+  var cell2 = parse_XLSBCell(data);
   var value = parse_RichStr(data);
   return [
-    cell,
+    cell2,
     value,
     "is"
   ];
 }
 function parse_BrtCellSt(data) {
-  var cell = parse_XLSBCell(data);
+  var cell2 = parse_XLSBCell(data);
   var value = parse_XLWideString(data);
   return [
-    cell,
+    cell2,
     value,
     "str"
   ];
 }
 function parse_BrtShortSt(data) {
-  var cell = parse_XLSBShortCell(data);
+  var cell2 = parse_XLSBShortCell(data);
   var value = parse_XLWideString(data);
   return [
-    cell,
+    cell2,
     value,
     "str"
   ];
 }
 function parse_BrtFmlaBool(data, length, opts) {
   var end = data.l + length;
-  var cell = parse_XLSBCell(data);
-  cell.r = opts["!row"];
+  var cell2 = parse_XLSBCell(data);
+  cell2.r = opts["!row"];
   var value = data.read_shift(1);
   var o2 = [
-    cell,
+    cell2,
     value,
     "b"
   ];
   if (opts.cellFormula) {
     data.l += 2;
     var formula = parse_XLSBCellParsedFormula(data, end - data.l, opts);
-    o2[3] = stringify_formula(formula, null, cell, opts.supbooks, opts);
+    o2[3] = stringify_formula(formula, null, cell2, opts.supbooks, opts);
   } else data.l = end;
   return o2;
 }
 function parse_BrtFmlaError(data, length, opts) {
   var end = data.l + length;
-  var cell = parse_XLSBCell(data);
-  cell.r = opts["!row"];
+  var cell2 = parse_XLSBCell(data);
+  cell2.r = opts["!row"];
   var value = data.read_shift(1);
   var o2 = [
-    cell,
+    cell2,
     value,
     "e"
   ];
   if (opts.cellFormula) {
     data.l += 2;
     var formula = parse_XLSBCellParsedFormula(data, end - data.l, opts);
-    o2[3] = stringify_formula(formula, null, cell, opts.supbooks, opts);
+    o2[3] = stringify_formula(formula, null, cell2, opts.supbooks, opts);
   } else data.l = end;
   return o2;
 }
 function parse_BrtFmlaNum(data, length, opts) {
   var end = data.l + length;
-  var cell = parse_XLSBCell(data);
-  cell.r = opts["!row"];
+  var cell2 = parse_XLSBCell(data);
+  cell2.r = opts["!row"];
   var value = parse_Xnum(data);
   var o2 = [
-    cell,
+    cell2,
     value,
     "n"
   ];
   if (opts.cellFormula) {
     data.l += 2;
     var formula = parse_XLSBCellParsedFormula(data, end - data.l, opts);
-    o2[3] = stringify_formula(formula, null, cell, opts.supbooks, opts);
+    o2[3] = stringify_formula(formula, null, cell2, opts.supbooks, opts);
   } else data.l = end;
   return o2;
 }
 function parse_BrtFmlaString(data, length, opts) {
   var end = data.l + length;
-  var cell = parse_XLSBCell(data);
-  cell.r = opts["!row"];
+  var cell2 = parse_XLSBCell(data);
+  cell2.r = opts["!row"];
   var value = parse_XLWideString(data);
   var o2 = [
-    cell,
+    cell2,
     value,
     "str"
   ];
   if (opts.cellFormula) {
     data.l += 2;
     var formula = parse_XLSBCellParsedFormula(data, end - data.l, opts);
-    o2[3] = stringify_formula(formula, null, cell, opts.supbooks, opts);
+    o2[3] = stringify_formula(formula, null, cell2, opts.supbooks, opts);
   } else data.l = end;
   return o2;
 }
@@ -122382,7 +122635,7 @@ function parse_ws_bin(data, _opts, idx, rels, wb, themes, styles) {
   };
   var state = [];
   var pass = false, end = false;
-  var row, p, cf, R2, C2, addr, sstr, rr2, cell;
+  var row, p, cf, R2, C2, addr, sstr, rr2, cell2;
   var merges = [];
   opts.biff = 12;
   opts["!row"] = 0;
@@ -122586,18 +122839,18 @@ function parse_ws_bin(data, _opts, idx, rels, wb, themes, styles) {
       case 426:
         if (!opts.cellFormula) break;
         arrayf.push(val);
-        cell = opts.dense ? s2[R2][C2] : s2[encode_col(C2) + rr2];
-        cell.f = stringify_formula(val[1], refguess, {
+        cell2 = opts.dense ? s2[R2][C2] : s2[encode_col(C2) + rr2];
+        cell2.f = stringify_formula(val[1], refguess, {
           r: row.r,
           c: C2
         }, supbooks, opts);
-        cell.F = encode_range(val[0]);
+        cell2.F = encode_range(val[0]);
         break;
       case 427:
         if (!opts.cellFormula) break;
         sharedf[encode_cell(val[0].s)] = val[1];
-        cell = opts.dense ? s2[R2][C2] : s2[encode_col(C2) + rr2];
-        cell.f = stringify_formula(val[1], refguess, {
+        cell2 = opts.dense ? s2[R2][C2] : s2[encode_col(C2) + rr2];
+        cell2.f = stringify_formula(val[1], refguess, {
           r: row.r,
           c: C2
         }, supbooks, opts);
@@ -123741,28 +123994,28 @@ function xlml_set_custprop(Custprops, key2, cp, val) {
   }
   Custprops[unescapexml(key2)] = oval;
 }
-function safe_format_xlml(cell, nf, o2) {
-  if (cell.t === "z") return;
+function safe_format_xlml(cell2, nf, o2) {
+  if (cell2.t === "z") return;
   if (!o2 || o2.cellText !== false) try {
-    if (cell.t === "e") {
-      cell.w = cell.w || BErr[cell.v];
+    if (cell2.t === "e") {
+      cell2.w = cell2.w || BErr[cell2.v];
     } else if (nf === "General") {
-      if (cell.t === "n") {
-        if ((cell.v | 0) === cell.v) cell.w = cell.v.toString(10);
-        else cell.w = SSF_general_num(cell.v);
-      } else cell.w = SSF_general(cell.v);
-    } else cell.w = xlml_format(nf || "General", cell.v);
+      if (cell2.t === "n") {
+        if ((cell2.v | 0) === cell2.v) cell2.w = cell2.v.toString(10);
+        else cell2.w = SSF_general_num(cell2.v);
+      } else cell2.w = SSF_general(cell2.v);
+    } else cell2.w = xlml_format(nf || "General", cell2.v);
   } catch (e2) {
     if (o2.WTF) throw e2;
   }
   try {
     var z2 = XLMLFormatMap[nf] || nf || "General";
-    if (o2.cellNF) cell.z = z2;
-    if (o2.cellDates && cell.t == "n" && fmt_is_date(z2)) {
-      var _d = SSF_parse_date_code(cell.v);
+    if (o2.cellNF) cell2.z = z2;
+    if (o2.cellDates && cell2.t == "n" && fmt_is_date(z2)) {
+      var _d = SSF_parse_date_code(cell2.v);
       if (_d) {
-        cell.t = "d";
-        cell.v = new Date(_d.y, _d.m - 1, _d.d, _d.H, _d.M, _d.S, _d.u);
+        cell2.t = "d";
+        cell2.v = new Date(_d.y, _d.m - 1, _d.d, _d.H, _d.M, _d.S, _d.u);
       }
     }
   } catch (e2) {
@@ -123778,8 +124031,8 @@ function process_style_xlml(styles, stag, opts) {
   }
   styles[stag.ID] = stag;
 }
-function parse_xlml_data(xml, ss2, data, cell, base, styles, csty, row, arrayf, o2) {
-  var nf = "General", sid = cell.StyleID, S2 = {};
+function parse_xlml_data(xml, ss2, data, cell2, base, styles, csty, row, arrayf, o2) {
+  var nf = "General", sid = cell2.StyleID, S2 = {};
   o2 = o2 || {};
   var interiors = [];
   var i2 = 0;
@@ -123793,57 +124046,57 @@ function parse_xlml_data(xml, ss2, data, cell, base, styles, csty, row, arrayf, 
   }
   switch (data.Type) {
     case "Boolean":
-      cell.t = "b";
-      cell.v = parsexmlbool(xml);
+      cell2.t = "b";
+      cell2.v = parsexmlbool(xml);
       break;
     case "String":
-      cell.t = "s";
-      cell.r = xlml_fixstr(unescapexml(xml));
-      cell.v = xml.indexOf("<") > -1 ? unescapexml(ss2 || xml).replace(/<.*?>/g, "") : cell.r;
+      cell2.t = "s";
+      cell2.r = xlml_fixstr(unescapexml(xml));
+      cell2.v = xml.indexOf("<") > -1 ? unescapexml(ss2 || xml).replace(/<.*?>/g, "") : cell2.r;
       break;
     case "DateTime":
       if (xml.slice(-1) != "Z") xml += "Z";
-      cell.v = (parseDate(xml) - new Date(Date.UTC(1899, 11, 30))) / (24 * 60 * 60 * 1e3);
-      if (cell.v !== cell.v) cell.v = unescapexml(xml);
-      else if (cell.v < 60) cell.v = cell.v - 1;
+      cell2.v = (parseDate(xml) - new Date(Date.UTC(1899, 11, 30))) / (24 * 60 * 60 * 1e3);
+      if (cell2.v !== cell2.v) cell2.v = unescapexml(xml);
+      else if (cell2.v < 60) cell2.v = cell2.v - 1;
       if (!nf || nf == "General") nf = "yyyy-mm-dd";
     /* falls through */
     case "Number":
-      if (cell.v === void 0) cell.v = +xml;
-      if (!cell.t) cell.t = "n";
+      if (cell2.v === void 0) cell2.v = +xml;
+      if (!cell2.t) cell2.t = "n";
       break;
     case "Error":
-      cell.t = "e";
-      cell.v = RBErr[xml];
-      if (o2.cellText !== false) cell.w = xml;
+      cell2.t = "e";
+      cell2.v = RBErr[xml];
+      if (o2.cellText !== false) cell2.w = xml;
       break;
     default:
       if (xml == "" && ss2 == "") {
-        cell.t = "z";
+        cell2.t = "z";
       } else {
-        cell.t = "s";
-        cell.v = xlml_fixstr(ss2 || xml);
+        cell2.t = "s";
+        cell2.v = xlml_fixstr(ss2 || xml);
       }
       break;
   }
-  safe_format_xlml(cell, nf, o2);
+  safe_format_xlml(cell2, nf, o2);
   if (o2.cellFormula !== false) {
-    if (cell.Formula) {
-      var fstr = unescapexml(cell.Formula);
+    if (cell2.Formula) {
+      var fstr = unescapexml(cell2.Formula);
       if (fstr.charCodeAt(0) == 61) fstr = fstr.slice(1);
-      cell.f = rc_to_a1(fstr, base);
-      delete cell.Formula;
-      if (cell.ArrayRange == "RC") cell.F = rc_to_a1("RC:RC", base);
-      else if (cell.ArrayRange) {
-        cell.F = rc_to_a1(cell.ArrayRange, base);
+      cell2.f = rc_to_a1(fstr, base);
+      delete cell2.Formula;
+      if (cell2.ArrayRange == "RC") cell2.F = rc_to_a1("RC:RC", base);
+      else if (cell2.ArrayRange) {
+        cell2.F = rc_to_a1(cell2.ArrayRange, base);
         arrayf.push([
-          safe_decode_range(cell.F),
-          cell.F
+          safe_decode_range(cell2.F),
+          cell2.F
         ]);
       }
     } else {
       for (i2 = 0; i2 < arrayf.length; ++i2) if (base.r >= arrayf[i2][0].s.r && base.r <= arrayf[i2][0].e.r) {
-        if (base.c >= arrayf[i2][0].s.c && base.c <= arrayf[i2][0].e.c) cell.F = arrayf[i2][1];
+        if (base.c >= arrayf[i2][0].s.c && base.c <= arrayf[i2][0].e.c) cell2.F = arrayf[i2][1];
       }
     }
   }
@@ -123851,9 +124104,9 @@ function parse_xlml_data(xml, ss2, data, cell, base, styles, csty, row, arrayf, 
     interiors.forEach(function(x2) {
       if (!S2.patternType && x2.patternType) S2.patternType = x2.patternType;
     });
-    cell.s = S2;
+    cell2.s = S2;
   }
-  if (cell.StyleID !== void 0) cell.ixfe = cell.StyleID;
+  if (cell2.StyleID !== void 0) cell2.ixfe = cell2.StyleID;
 }
 function xlml_clean_comment(comment) {
   comment.t = comment.v || "";
@@ -123909,7 +124162,7 @@ function parse_xlml_xml(d2, _opts) {
   var state = [], tmp;
   if (DENSE != null && opts.dense == null) opts.dense = DENSE;
   var sheets = {}, sheetnames = [], cursheet = opts.dense ? [] : {}, sheetname = "";
-  var cell = {}, row = {};
+  var cell2 = {}, row = {};
   var dtag = xlml_parsexmltag('<Data ss:Type="String">'), didx = 0;
   var c2 = 0, r2 = 0;
   var refguess = {
@@ -123952,7 +124205,7 @@ function parse_xlml_xml(d2, _opts) {
       }
       if (state[state.length - 1][1]) break;
       if (Rn2[1] === "/") parse_xlml_data(str.slice(didx, Rn2.index), ss2, dtag, state[state.length - 1][0] == /*"Comment"*/
-      "comment" ? comment : cell, {
+      "comment" ? comment : cell2, {
         c: c2,
         r: r2
       }, styles, cstys[c2], row, arrayf, opts);
@@ -123964,24 +124217,24 @@ function parse_xlml_xml(d2, _opts) {
       break;
     case "cell":
       if (Rn2[1] === "/") {
-        if (comments.length > 0) cell.c = comments;
-        if ((!opts.sheetRows || opts.sheetRows > r2) && cell.v !== void 0) {
+        if (comments.length > 0) cell2.c = comments;
+        if ((!opts.sheetRows || opts.sheetRows > r2) && cell2.v !== void 0) {
           if (opts.dense) {
             if (!cursheet[r2]) cursheet[r2] = [];
-            cursheet[r2][c2] = cell;
-          } else cursheet[encode_col(c2) + encode_row(r2)] = cell;
+            cursheet[r2][c2] = cell2;
+          } else cursheet[encode_col(c2) + encode_row(r2)] = cell2;
         }
-        if (cell.HRef) {
-          cell.l = {
-            Target: unescapexml(cell.HRef)
+        if (cell2.HRef) {
+          cell2.l = {
+            Target: unescapexml(cell2.HRef)
           };
-          if (cell.HRefScreenTip) cell.l.Tooltip = cell.HRefScreenTip;
-          delete cell.HRef;
-          delete cell.HRefScreenTip;
+          if (cell2.HRefScreenTip) cell2.l.Tooltip = cell2.HRefScreenTip;
+          delete cell2.HRef;
+          delete cell2.HRefScreenTip;
         }
-        if (cell.MergeAcross || cell.MergeDown) {
-          cc2 = c2 + (parseInt(cell.MergeAcross, 10) | 0);
-          rr2 = r2 + (parseInt(cell.MergeDown, 10) | 0);
+        if (cell2.MergeAcross || cell2.MergeDown) {
+          cc2 = c2 + (parseInt(cell2.MergeAcross, 10) | 0);
+          rr2 = r2 + (parseInt(cell2.MergeDown, 10) | 0);
           merges.push({
             s: {
               c: c2,
@@ -123994,9 +124247,9 @@ function parse_xlml_xml(d2, _opts) {
           });
         }
         if (!opts.sheetStubs) {
-          if (cell.MergeAcross) c2 = cc2 + 1;
+          if (cell2.MergeAcross) c2 = cc2 + 1;
           else ++c2;
-        } else if (cell.MergeAcross || cell.MergeDown) {
+        } else if (cell2.MergeAcross || cell2.MergeDown) {
           for (var cma = c2; cma <= cc2; ++cma) {
             for (var cmd = r2; cmd <= rr2; ++cmd) {
               if (cma > c2 || cmd > r2) {
@@ -124014,8 +124267,8 @@ function parse_xlml_xml(d2, _opts) {
           c2 = cc2 + 1;
         } else ++c2;
       } else {
-        cell = xlml_parsexmltagobj(Rn2[0]);
-        if (cell.Index) c2 = +cell.Index - 1;
+        cell2 = xlml_parsexmltagobj(Rn2[0]);
+        if (cell2.Index) c2 = +cell2.Index - 1;
         if (c2 < refguess.s.c) refguess.s.c = c2;
         if (c2 > refguess.e.c) refguess.e.c = c2;
         if (Rn2[0].slice(-2) === "/>") ++c2;
@@ -125184,7 +125437,7 @@ function parse_workbook(blob, options) {
     if (icv < 64) return palette[icv - 8] || XLSIcv[icv];
     return XLSIcv[icv];
   };
-  var process_cell_style = function pcs(cell, line, options2) {
+  var process_cell_style = function pcs(cell2, line, options2) {
     var xfd = line.XF.data;
     if (!xfd || !xfd.patternType || !options2 || !options2.cellStyles) return;
     line.s = {};
@@ -125201,14 +125454,14 @@ function parse_workbook(blob, options) {
       };
     }
   };
-  var addcell = function addcell2(cell, line, options2) {
+  var addcell = function addcell2(cell2, line, options2) {
     if (file_depth > 1) return;
-    if (options2.sheetRows && cell.r >= options2.sheetRows) return;
-    if (options2.cellStyles && line.XF && line.XF.data) process_cell_style(cell, line, options2);
+    if (options2.sheetRows && cell2.r >= options2.sheetRows) return;
+    if (options2.cellStyles && line.XF && line.XF.data) process_cell_style(cell2, line, options2);
     delete line.ixfe;
     delete line.XF;
-    lastcell = cell;
-    last_cell = encode_cell(cell);
+    lastcell = cell2;
+    last_cell = encode_cell(cell2);
     if (!range || !range.s || !range.e) range = {
       s: {
         r: 0,
@@ -125219,24 +125472,24 @@ function parse_workbook(blob, options) {
         c: 0
       }
     };
-    if (cell.r < range.s.r) range.s.r = cell.r;
-    if (cell.c < range.s.c) range.s.c = cell.c;
-    if (cell.r + 1 > range.e.r) range.e.r = cell.r + 1;
-    if (cell.c + 1 > range.e.c) range.e.c = cell.c + 1;
+    if (cell2.r < range.s.r) range.s.r = cell2.r;
+    if (cell2.c < range.s.c) range.s.c = cell2.c;
+    if (cell2.r + 1 > range.e.r) range.e.r = cell2.r + 1;
+    if (cell2.c + 1 > range.e.c) range.e.c = cell2.c + 1;
     if (options2.cellFormula && line.f) {
       for (var afi = 0; afi < arrayf.length; ++afi) {
-        if (arrayf[afi][0].s.c > cell.c || arrayf[afi][0].s.r > cell.r) continue;
-        if (arrayf[afi][0].e.c < cell.c || arrayf[afi][0].e.r < cell.r) continue;
+        if (arrayf[afi][0].s.c > cell2.c || arrayf[afi][0].s.r > cell2.r) continue;
+        if (arrayf[afi][0].e.c < cell2.c || arrayf[afi][0].e.r < cell2.r) continue;
         line.F = encode_range(arrayf[afi][0]);
-        if (arrayf[afi][0].s.c != cell.c || arrayf[afi][0].s.r != cell.r) delete line.f;
-        if (line.f) line.f = "" + stringify_formula(arrayf[afi][1], range, cell, supbooks, opts);
+        if (arrayf[afi][0].s.c != cell2.c || arrayf[afi][0].s.r != cell2.r) delete line.f;
+        if (line.f) line.f = "" + stringify_formula(arrayf[afi][1], range, cell2, supbooks, opts);
         break;
       }
     }
     {
       if (options2.dense) {
-        if (!out[cell.r]) out[cell.r] = [];
-        out[cell.r][cell.c] = line;
+        if (!out[cell2.r]) out[cell2.r] = [];
+        out[cell2.r][cell2.c] = line;
       } else out[last_cell] = line;
     }
   };
@@ -130230,9 +130483,9 @@ function html_to_sheet(str, _opts) {
     if (hd != "<td" && hd != "<th") continue;
     var cells = row.split(/<\/t[dh]>/i);
     for (j2 = 0; j2 < cells.length; ++j2) {
-      var cell = cells[j2].trim();
-      if (!cell.match(/<t[dh]/i)) continue;
-      var m2 = cell, cc2 = 0;
+      var cell2 = cells[j2].trim();
+      if (!cell2.match(/<t[dh]/i)) continue;
+      var m2 = cell2, cc2 = 0;
       while (m2.charAt(0) == "<" && (cc2 = m2.indexOf(">")) > -1) m2 = m2.slice(cc2 + 1);
       for (var midx = 0; midx < merges.length; ++midx) {
         var _merge = merges[midx];
@@ -130241,7 +130494,7 @@ function html_to_sheet(str, _opts) {
           midx = -1;
         }
       }
-      var tag = parsexmltag(cell.slice(0, cell.indexOf(">")));
+      var tag = parsexmltag(cell2.slice(0, cell2.indexOf(">")));
       CS = tag.colspan ? +tag.colspan : 1;
       if ((RS = +tag.rowspan) > 1 || CS > 1) merges.push({
         s: {
@@ -130330,17 +130583,17 @@ function make_html_row(ws2, r2, R2, o2) {
       r: R2,
       c: C2
     });
-    var cell = o2.dense ? (ws2[R2] || [])[C2] : ws2[coord];
-    var w2 = cell && cell.v != null && (cell.h || escapehtml(cell.w || (format_cell(cell), cell.w) || "")) || "";
+    var cell2 = o2.dense ? (ws2[R2] || [])[C2] : ws2[coord];
+    var w2 = cell2 && cell2.v != null && (cell2.h || escapehtml(cell2.w || (format_cell(cell2), cell2.w) || "")) || "";
     var sp = {};
     if (RS > 1) sp.rowspan = RS;
     if (CS > 1) sp.colspan = CS;
     if (o2.editable) w2 = '<span contenteditable="true">' + w2 + "</span>";
-    else if (cell) {
-      sp["data-t"] = cell && cell.t || "z";
-      if (cell.v != null) sp["data-v"] = cell.v;
-      if (cell.z != null) sp["data-z"] = cell.z;
-      if (cell.l && (cell.l.Target || "#").charAt(0) != "#") w2 = '<a href="' + cell.l.Target + '">' + w2 + "</a>";
+    else if (cell2) {
+      sp["data-t"] = cell2 && cell2.t || "z";
+      if (cell2.v != null) sp["data-v"] = cell2.v;
+      if (cell2.z != null) sp["data-z"] = cell2.z;
+      if (cell2.l && (cell2.l.Target || "#").charAt(0) != "#") w2 = '<a href="' + cell2.l.Target + '">' + w2 + "</a>";
     }
     sp.id = (o2.id || "sjs") + "-" + coord;
     oo2.push(writextag("td", w2, sp));
@@ -131867,9 +132120,9 @@ function parse_TST_Tile(M2, root) {
     nrows: varint_to_i32(pb[4][0].data) >>> 0,
     data: ri2.reduce(function(acc, x2) {
       if (!acc[x2.R]) acc[x2.R] = [];
-      x2.cells.forEach(function(cell, C2) {
+      x2.cells.forEach(function(cell2, C2) {
         if (acc[x2.R][C2]) throw new Error("Duplicate cell r=".concat(x2.R, " c=").concat(C2));
-        acc[x2.R][C2] = cell;
+        acc[x2.R][C2] = cell2;
       });
       return acc;
     }, [])
@@ -132823,7 +133076,7 @@ function sheet_add_json(_ws, js2, opts) {
       _C = _origin.c;
     }
   }
-  var cell;
+  var cell2;
   var range = {
     s: {
       c: 0,
@@ -132859,7 +133112,7 @@ function sheet_add_json(_ws, js2, opts) {
         c: _C + C2,
         r: _R + R2 + offset
       });
-      cell = ws_get_cell_stub(ws2, ref);
+      cell2 = ws_get_cell_stub(ws2, ref);
       if (v2 && typeof v2 === "object" && !(v2 instanceof Date)) {
         ws2[ref] = v2;
       } else {
@@ -132877,18 +133130,18 @@ function sheet_add_json(_ws, js2, opts) {
           t2 = "e";
           v2 = 0;
         }
-        if (!cell) ws2[ref] = cell = {
+        if (!cell2) ws2[ref] = cell2 = {
           t: t2,
           v: v2
         };
         else {
-          cell.t = t2;
-          cell.v = v2;
-          delete cell.w;
-          delete cell.R;
-          if (z2) cell.z = z2;
+          cell2.t = t2;
+          cell2.v = v2;
+          delete cell2.w;
+          delete cell2.R;
+          if (z2) cell2.z = z2;
         }
-        if (z2) cell.z = z2;
+        if (z2) cell2.z = z2;
       }
     });
   });
@@ -132972,27 +133225,27 @@ function book_set_sheet_visibility(wb, sh, vis) {
   }
   wb.Workbook.Sheets[idx].Hidden = vis;
 }
-function cell_set_number_format(cell, fmt) {
-  cell.z = fmt;
-  return cell;
+function cell_set_number_format(cell2, fmt) {
+  cell2.z = fmt;
+  return cell2;
 }
-function cell_set_hyperlink(cell, target, tooltip) {
+function cell_set_hyperlink(cell2, target, tooltip) {
   if (!target) {
-    delete cell.l;
+    delete cell2.l;
   } else {
-    cell.l = {
+    cell2.l = {
       Target: target
     };
-    if (tooltip) cell.l.Tooltip = tooltip;
+    if (tooltip) cell2.l.Tooltip = tooltip;
   }
-  return cell;
+  return cell2;
 }
-function cell_set_internal_link(cell, range, tooltip) {
-  return cell_set_hyperlink(cell, "#" + range, tooltip);
+function cell_set_internal_link(cell2, range, tooltip) {
+  return cell_set_hyperlink(cell2, "#" + range, tooltip);
 }
-function cell_add_comment(cell, text, author) {
-  if (!cell.c) cell.c = [];
-  cell.c.push({
+function cell_add_comment(cell2, text, author) {
+  if (!cell2.c) cell2.c = [];
+  cell2.c.push({
     t: text,
     a: author || "SheetJS"
   });
@@ -133001,13 +133254,13 @@ function sheet_set_array_formula(ws2, range, formula, dynamic) {
   var rng = typeof range != "string" ? range : safe_decode_range(range);
   var rngstr = typeof range == "string" ? range : encode_range(range);
   for (var R2 = rng.s.r; R2 <= rng.e.r; ++R2) for (var C2 = rng.s.c; C2 <= rng.e.c; ++C2) {
-    var cell = ws_get_cell_stub(ws2, R2, C2);
-    cell.t = "n";
-    cell.F = rngstr;
-    delete cell.v;
+    var cell2 = ws_get_cell_stub(ws2, R2, C2);
+    cell2.t = "n";
+    cell2.F = rngstr;
+    delete cell2.v;
     if (R2 == rng.s.r && C2 == rng.s.c) {
-      cell.f = formula;
-      if (dynamic) cell.D = true;
+      cell2.f = formula;
+      if (dynamic) cell2.D = true;
     }
   }
   return ws2;
@@ -133671,9 +133924,41 @@ var ImapMailConnector = class extends Connector {
     const state = normalizeState(this.lastState);
     const signal = this.signal;
     const failures = [];
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    state.diagnostics ??= {
+      accounts: {}
+    };
+    for (const account of config.accounts) {
+      const key2 = String(account.slot);
+      const entry = state.diagnostics.accounts[key2] ?? {
+        slot: account.slot,
+        username: account.username,
+        host: account.host,
+        folders: {}
+      };
+      entry.username = account.username;
+      entry.host = account.host;
+      entry.lastError = void 0;
+      for (const folder of Object.values(entry.folders)) {
+        folder.newThisRound = 0;
+      }
+      state.diagnostics.accounts[key2] = entry;
+    }
+    state.otpNoise ??= [];
+    const cutoff24h = Date.now() - 24 * 60 * 60 * 1e3;
+    const cutoff7d = Date.now() - 7 * 24 * 60 * 60 * 1e3;
+    const toDelete = state.otpNoise.filter((entry) => !entry.deletedAt && Date.parse(entry.emittedAt) <= cutoff24h);
+    if (toDelete.length > 0) {
+      yield {
+        updates: toDelete.map((entry) => del(entry.id))
+      };
+      for (const entry of toDelete) entry.deletedAt = nowIso;
+    }
+    state.otpNoise = state.otpNoise.filter((entry) => !entry.deletedAt || Date.parse(entry.deletedAt) > cutoff7d).sort((a2, b3) => Date.parse(b3.emittedAt) - Date.parse(a2.emittedAt)).slice(0, 500);
     for (const account of config.accounts) {
       signal.throwIfAborted();
       let session = null;
+      let currentNamespace = null;
       try {
         session = await ImapSession.open({
           server: `${account.host}:${account.port}`,
@@ -133695,6 +133980,7 @@ var ImapMailConnector = class extends Connector {
             throw new Error(`\u627E\u4E0D\u5230\u6587\u4EF6\u5939 "${requested}"\u3002\u670D\u52A1\u5668\u4E0A\u7684\u6587\u4EF6\u5939\uFF1A${folders.map((item) => item.decoded).join("\u3001") || "(\u65E0)"}`);
           }
           const namespace = account.slot === 1 ? folder.wire : `${account.accountId}#${account.slot}#${folder.wire}`;
+          currentNamespace = namespace;
           console.info(`IMAP: \u8D26\u53F7 ${account.slot} (${account.username}) syncing ${folder.decoded}`);
           yield* this.#syncFolder({
             session,
@@ -133714,6 +134000,11 @@ var ImapMailConnector = class extends Connector {
           username: account.username,
           message
         });
+        const diag = state.diagnostics?.accounts[String(account.slot)];
+        if (diag) diag.lastError = message;
+        if (currentNamespace) {
+          folderDiagnostics(state, account, currentNamespace).lastError = message;
+        }
         console.info(`IMAP: \u8D26\u53F7 ${account.slot}\uFF08${account.username}\uFF09\u5931\u8D25\uFF1A${message}`);
       } finally {
         await session?.close().catch(() => void 0);
@@ -133724,9 +134015,21 @@ var ImapMailConnector = class extends Connector {
       return failed ? `\u8D26\u53F7${account.slot} \u5931\u8D25: ${failed.message}` : `\u8D26\u53F7${account.slot} ok`;
     }).join(", ");
     console.info(`IMAP: poll done; ${summary}; state ${estimateStateBytes(state)} bytes`);
+    const diagDoc = stabilizeDiagnostics(state, diagnosticsDoc(state, "1970-01-01T00:00:00.000Z"), nowIso);
     if (config.accounts.length > 0 && failures.length === config.accounts.length) {
+      yield {
+        updates: [
+          upsert(diagDoc)
+        ]
+      };
       throw new Error(`\u5168\u90E8 ${config.accounts.length} \u4E2A\u8D26\u53F7\u540C\u6B65\u5931\u8D25\uFF1A${failures.map((item) => `\u8D26\u53F7 ${item.slot}\uFF08${item.username}\uFF09\uFF1A${item.message}`).join("\uFF1B")}`);
     }
+    yield {
+      updates: [
+        upsert(diagDoc)
+      ],
+      state
+    };
     yield {
       updates: [],
       state
@@ -133736,6 +134039,8 @@ var ImapMailConnector = class extends Connector {
     const { session, state, account, config, budget, signal } = context;
     const wire = folder.wire;
     const key2 = folderKey(namespace);
+    let emittedDocs = 0;
+    let backfillRemaining = 0;
     const status = await session.examine(wire);
     const validity = status.uidValidity;
     const snapshot = await loadSnapshot(this.dataDir, namespace);
@@ -133782,10 +134087,12 @@ var ImapMailConnector = class extends Connector {
       const batch = incremental.slice(incrementalIndex, incrementalIndex + take);
       incrementalIndex += batch.length;
       signal.throwIfAborted();
-      const built = await this.#fetchAndBuild(session, wire, validity, account, config, batch);
+      const built = await this.#fetchAndBuild(session, wire, validity, account, config, state, batch);
       if (built.updates.length > 0) yield {
         updates: built.updates
       };
+      recordOtpNoise(state, built.updates);
+      emittedDocs += built.entries.length;
       folderState = advanceIncremental(folderState, batch);
       state.folders[key2] = folderState;
       snapshotState = setSnapshotEntries(snapshotState, built.entries);
@@ -133801,12 +134108,14 @@ var ImapMailConnector = class extends Connector {
         const batch = candidates.slice(backfillIndex, backfillIndex + take);
         backfillIndex += batch.length;
         signal.throwIfAborted();
-        const built = await this.#fetchAndBuild(session, wire, validity, account, config, batch);
+        const built = await this.#fetchAndBuild(session, wire, validity, account, config, state, batch);
         if (built.updates.length > 0) {
           yield {
             updates: built.updates
           };
         }
+        recordOtpNoise(state, built.updates);
+        emittedDocs += built.entries.length;
         folderState = advanceBackfill(folderState, batch);
         state.folders[key2] = folderState;
         snapshotState = setSnapshotEntries(snapshotState, built.entries);
@@ -133814,9 +134123,11 @@ var ImapMailConnector = class extends Connector {
         budget.remaining -= batch.length;
         console.info(`IMAP: \u8D26\u53F7 ${account.slot} ${folder.decoded} backfill ${batch.length} (${built.missing.length} missing), remaining budget ${budget.remaining}`);
       }
+      backfillRemaining = folderState.backfill?.active ? Math.max(0, candidates.length - backfillIndex) : 0;
       if (folderState.backfill?.active && backfillIndex >= candidates.length) {
         folderState = finishBackfill(folderState);
         state.folders[key2] = folderState;
+        backfillRemaining = 0;
       }
     }
     signal.throwIfAborted();
@@ -133843,6 +134154,16 @@ var ImapMailConnector = class extends Connector {
         state.folders[key2] = folderState;
       }
     }
+    const diag = folderDiagnostics(state, account, namespace);
+    if (!diag.lastSuccessAt || emittedDocs > 0) {
+      diag.lastSuccessAt = (/* @__PURE__ */ new Date()).toISOString();
+    }
+    diag.uidValidity = validity;
+    diag.lastUid = folderState.lastUid;
+    diag.newThisRound = (diag.newThisRound ?? 0) + emittedDocs;
+    diag.totalIndexed = (diag.totalIndexed ?? 0) + emittedDocs;
+    diag.backfillRemaining = backfillRemaining;
+    delete diag.lastError;
   }
   async *#deleteBatches(ids) {
     for (let i2 = 0; i2 < ids.length; i2 += DELETE_BATCH) {
@@ -133867,7 +134188,7 @@ var ImapMailConnector = class extends Connector {
     await saveSnapshot(this.dataDir, namespace, next);
     return next;
   }
-  async #fetchAndBuild(session, folder, uidValidity, account, config, uids) {
+  async #fetchAndBuild(session, folder, uidValidity, account, config, state, uids) {
     const metas = await session.fetchMeta(uids);
     const wanted = new Map(metas.map((meta) => [
       meta.uid,
@@ -133891,6 +134212,7 @@ var ImapMailConnector = class extends Connector {
     }
     const updates = [];
     const entries2 = [];
+    const threads = /* @__PURE__ */ new Set();
     for (const uid of uids) {
       const meta = wanted.get(uid);
       if (!meta) continue;
@@ -133903,11 +134225,22 @@ var ImapMailConnector = class extends Connector {
         config,
         meta
       }, rawMap.get(uid), headerMap.get(uid));
-      updates.push(upsert(doc));
+      const metadata = doc.metadata;
+      const isOtp = metadata?.category === "otp";
+      const deletedOtp = isOtp && (state.otpNoise ?? []).some((entry) => entry.id === doc.id && entry.deletedAt);
+      if (!isOtp) {
+        const threadId = attachThread(doc, state);
+        if (threadId) threads.add(threadId);
+      }
+      if (!deletedOtp) updates.push(upsert(doc));
       entries2.push([
         uid,
         id
       ]);
+    }
+    for (const threadId of threads) {
+      const thread = state.threads?.[threadId];
+      if (thread) updates.push(upsert(threadDoc(threadId, thread)));
     }
     return {
       updates,
@@ -133969,6 +134302,9 @@ var ImapMailConnector = class extends Connector {
           content_format: "markdown",
           doc_updated_at: updatedAt,
           doc_type: "mail:message",
+          ...category === "otp" ? {
+            hide_from_search: true
+          } : {},
           metadata: asMetadata({
             ...baseMetadata,
             ...rendered.metadata,
@@ -134101,6 +134437,161 @@ function attachmentBytes(content, encoding) {
 }
 function escapeMarkdownText(value) {
   return String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/[\\`[\]()<>]/g, (char) => `\\${char}`).trim();
+}
+function attachThread(doc, state) {
+  const metadata = doc.metadata;
+  const threadId = typeof metadata?.thread_id === "string" ? metadata.thread_id.trim() : "";
+  if (!threadId) return "";
+  doc.parent_id = `mail:thread:${threadId}`;
+  updateThreadState(state, threadId, doc, metadata);
+  return threadId;
+}
+function updateThreadState(state, threadId, doc, metadata) {
+  state.threads ??= {};
+  const subject = String(metadata.thread_subject ?? metadata.subject ?? "(\u65E0\u4E3B\u9898)").slice(0, 120);
+  const date = doc.doc_updated_at ?? (/* @__PURE__ */ new Date()).toISOString();
+  const previous = state.threads[threadId];
+  const dedupeKey = typeof metadata.message_id === "string" && metadata.message_id.trim() ? metadata.message_id.trim() : doc.id;
+  if (previous?.ids?.includes(dedupeKey)) {
+    return;
+  }
+  if (!previous && Object.keys(state.threads).length >= 2e3) {
+    const oldest = Object.entries(state.threads).sort((a2, b3) => a2[1].lastDate.localeCompare(b3[1].lastDate))[0];
+    if (oldest) {
+      delete state.threads[oldest[0]];
+    }
+  }
+  const ids = previous?.ids ?? [];
+  ids.push(dedupeKey);
+  if (ids.length > 50) ids.splice(0, ids.length - 50);
+  state.threads[threadId] = {
+    subject,
+    count: (previous?.count ?? 0) + 1,
+    lastDate: previous && previous.lastDate > date ? previous.lastDate : date,
+    ids
+  };
+  enforceThreadIdBudget(state);
+}
+function enforceThreadIdBudget(state) {
+  const total = () => Object.values(state.threads ?? {}).reduce((sum, thread) => sum + (thread.ids?.length ?? 0), 0);
+  while (total() > 2e4) {
+    const oldest = Object.entries(state.threads ?? {}).sort((a2, b3) => a2[1].lastDate.localeCompare(b3[1].lastDate)).find(([, thread]) => (thread.ids?.length ?? 0) > 0);
+    if (!oldest) break;
+    oldest[1].ids = [];
+  }
+}
+function threadDoc(threadId, thread) {
+  return {
+    id: `mail:thread:${threadId}`,
+    title: `\u4F1A\u8BDD\uFF1A${thread.subject}`.slice(0, 120),
+    content: `\u672C\u4F1A\u8BDD\u5171 ${thread.count} \u5C01\uFF0C\u6700\u8FD1 ${thread.lastDate.slice(0, 10)}`,
+    content_format: "markdown",
+    doc_type: "mail:thread",
+    doc_updated_at: thread.lastDate,
+    metadata: asMetadata({
+      thread_id: threadId,
+      thread_subject: thread.subject,
+      thread_count: thread.count
+    })
+  };
+}
+function recordOtpNoise(state, updates) {
+  state.otpNoise ??= [];
+  const seen = new Set(state.otpNoise.map((entry) => entry.id));
+  for (const update2 of updates) {
+    if (update2.kind !== "upsert") continue;
+    const doc = update2.doc;
+    const metadata = doc.metadata;
+    if (metadata?.category !== "otp") continue;
+    if (seen.has(doc.id)) continue;
+    seen.add(doc.id);
+    state.otpNoise.push({
+      id: doc.id,
+      emittedAt: (/* @__PURE__ */ new Date()).toISOString()
+    });
+  }
+}
+function folderDiagnostics(state, account, namespace) {
+  state.diagnostics ??= {
+    accounts: {}
+  };
+  const key2 = String(account.slot);
+  const entry = state.diagnostics.accounts[key2] ?? {
+    slot: account.slot,
+    username: account.username,
+    host: account.host,
+    folders: {}
+  };
+  entry.folders[namespace] ??= {};
+  state.diagnostics.accounts[key2] = entry;
+  return entry.folders[namespace];
+}
+function contentSignature(value) {
+  let hash = 2166136261;
+  for (let i2 = 0; i2 < value.length; i2 += 1) {
+    hash ^= value.charCodeAt(i2);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16);
+}
+function stabilizeDiagnostics(state, doc, now) {
+  state.diagnostics ??= {
+    accounts: {}
+  };
+  const signature = contentSignature(doc.content ?? "");
+  if (state.diagnostics.signature === signature && state.diagnostics.updatedAt) {
+    doc.doc_updated_at = state.diagnostics.updatedAt;
+    doc.metadata = asMetadata({
+      updated_at: state.diagnostics.updatedAt
+    });
+    return doc;
+  }
+  state.diagnostics.signature = signature;
+  state.diagnostics.updatedAt = doc.doc_updated_at ?? now;
+  return doc;
+}
+function diagnosticsDoc(state, fallbackNow) {
+  const diagnostics = state.diagnostics ?? {
+    accounts: {}
+  };
+  const successTimes = Object.values(diagnostics.accounts).flatMap((account) => Object.values(account.folders).map((folder) => folder.lastSuccessAt ?? "")).filter(Boolean).sort();
+  const latest = successTimes.at(-1) ?? state.diagnostics?.updatedAt ?? fallbackNow;
+  const lines = [
+    "# \u90AE\u4EF6\u540C\u6B65\u72B6\u6001",
+    "",
+    `\u66F4\u65B0\uFF1A${latest}`
+  ];
+  const accounts = Object.values(diagnostics.accounts).sort((a2, b3) => a2.slot - b3.slot);
+  if (accounts.length === 0) lines.push("", "\u8FD8\u6CA1\u6709\u540C\u6B65\u8FC7\u4EFB\u4F55\u8D26\u53F7\u3002");
+  for (const account of accounts) {
+    lines.push("", `## \u8D26\u53F7 ${account.slot} \xB7 ${account.username}`);
+    if (account.lastError) {
+      lines.push(`> \u6700\u8FD1\u9519\u8BEF\uFF1A${account.lastError}`);
+    }
+    const folders = Object.entries(account.folders).sort((a2, b3) => a2[0].localeCompare(b3[0]));
+    if (folders.length === 0) {
+      lines.push("", "\uFF08\u8FD8\u6CA1\u6709\u6587\u4EF6\u5939\u8BB0\u5F55\uFF09");
+      continue;
+    }
+    lines.push("", "| \u6587\u4EF6\u5939 | \u6700\u8FD1\u6210\u529F | UIDVALIDITY | Last UID | \u672C\u8F6E\u65B0\u589E | \u56DE\u586B\u5269\u4F59 | \u603B\u6536\u5F55 | \u6700\u8FD1\u9519\u8BEF |", "| --- | --- | --- | --- | --- | --- | --- | --- |");
+    for (const [name, folder] of folders) {
+      lines.push(`| ${cell(name)} | ${cell(folder.lastSuccessAt ?? "-")} | ${cell(folder.uidValidity ?? "-")} | ${folder.lastUid ?? "-"} | ${folder.newThisRound ?? 0} | ${folder.backfillRemaining ?? 0} | ${folder.totalIndexed ?? 0} | ${cell(folder.lastError ?? "-")} |`);
+    }
+  }
+  return {
+    id: "mail:diagnostics",
+    title: "\u90AE\u4EF6\u540C\u6B65\u72B6\u6001",
+    content: lines.join("\n"),
+    content_format: "markdown",
+    doc_type: "mail:diagnostics",
+    doc_updated_at: latest,
+    metadata: asMetadata({
+      updated_at: latest
+    })
+  };
+}
+function cell(value) {
+  return value.replace(/\|/g, "\\|").replace(/[\r\n]+/g, " ");
 }
 function mailboxLink(host, parsedMetadata, renderedMetadata) {
   const name = host.toLowerCase();
@@ -134395,12 +134886,17 @@ function clamp2(value, min, max2) {
 }
 var __testing = {
   toUid,
+  stabilizeDiagnostics,
   docIdFor,
   normalizeConfig,
-  mailboxLink
+  mailboxLink,
+  attachThread,
+  threadDoc,
+  diagnosticsDoc
 };
 export {
   __testing,
+  attachThread,
   ImapMailConnector as default,
   normalizeConfig
 };

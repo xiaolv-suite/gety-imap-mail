@@ -6,6 +6,7 @@ import {
 	truncateText,
 } from './clean.ts';
 import { htmlToMarkdown } from './html.ts';
+import { buildThreadMetadata } from './thread.ts';
 import {
 	type AttachmentMeta,
 	type EmailAddress,
@@ -184,10 +185,19 @@ export async function parseEmail(
 		? undefined
 		: String(ctx.uidValidity);
 	if (!email.messageId) warnings.push('missing-message-id');
+	const references = normalizeReferences(email.references);
+	const thread = await buildThreadMetadata({
+		messageId: email.messageId ?? undefined,
+		inReplyTo: email.inReplyTo ?? undefined,
+		references,
+		subject,
+		fromAddress: from?.address,
+		accountId: ctx.accountId,
+	});
 	const metadata: EmailMetadata = {
 		...(email.messageId ? { message_id: email.messageId } : {}),
 		...(email.inReplyTo ? { in_reply_to: email.inReplyTo } : {}),
-		references: normalizeReferences(email.references),
+		references,
 		...(from ? { from } : {}),
 		to: toAddressList(email.to),
 		cc: toAddressList(email.cc),
@@ -203,6 +213,8 @@ export async function parseEmail(
 		attachments: attachmentMetadata(email),
 		truncated: truncated.truncated,
 		warnings: [...new Set(warnings)],
+		thread_id: thread.thread_id,
+		...(thread.thread_subject ? { thread_subject: thread.thread_subject } : {}),
 	};
 
 	return {

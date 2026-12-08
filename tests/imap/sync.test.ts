@@ -57,10 +57,17 @@ async function poll(
 	return results;
 }
 
-function upserts(results: PollResult[]) {
+function allUpserts(results: PollResult[]) {
 	return results.flatMap((result) =>
 		result.updates.filter((update) => update.kind === 'upsert')
 	).map((update) => update.kind === 'upsert' ? update.doc : null);
+}
+
+function upserts(results: PollResult[]) {
+	return allUpserts(results).filter((doc) =>
+		doc != null && doc.id !== 'mail:diagnostics' &&
+		doc.doc_type !== 'mail:thread'
+	);
 }
 
 function deletes(results: PollResult[]): string[] {
@@ -860,6 +867,218 @@ Deno.test('mailbox links: exact Gmail hosts and subject escaping', () => {
 	assert(qq.includes('\\<'));
 });
 
+Deno.test('sync: diagnostics doc reports accounts and folders', async () => {
+	const server = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		server.append('INBOX', 'Subject: hi\r\n\r\nbody');
+		const results = await poll(connector(server.port, dataDir));
+		const diag = allUpserts(results).filter((doc) => doc != null).find((doc) =>
+			doc.id === 'mail:diagnostics'
+		);
+		assert(diag);
+		assertEquals(diag.doc_type, 'mail:diagnostics');
+		assertEquals(diag.title, '邮件同步状态');
+		assert(diag.content?.includes('账号 1'));
+		assert(diag.content?.includes('INBOX'));
+		const second = await poll(
+			connector(server.port, dataDir, results.at(-1)?.state),
+		);
+		const diag2 = allUpserts(second).filter((doc) => doc != null).find((doc) =>
+			doc.id === 'mail:diagnostics'
+		);
+		assert(diag2);
+		assertEquals(diag2.doc_updated_at, diag.doc_updated_at);
+	} finally {
+		await server.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('sync: diagnostics still emitted when every account fails', async () => {
+	const server = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		const instance = connector(server.port, dataDir, null, 200, {
+			password: 'wrong-token',
+		});
+		const updates: { kind: string; doc?: { id: string; content?: string } }[] =
+			[];
+		let failed = false;
+		try {
+			for await (const result of instance.poll()) {
+				for (const update of result.updates) {
+					updates.push(update as never);
+				}
+			}
+		} catch {
+			failed = true;
+		}
+		assert(failed);
+		const diag = updates.find((update) =>
+			update.kind === 'upsert' && update.doc?.id === 'mail:diagnostics'
+		);
+		assert(diag);
+		assert(diag.doc?.content?.includes('最近错误'));
+	} finally {
+		await server.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('sync: OTP docs are hidden and deleted after 24h idempotently', async () => {
+	const server = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		const raw = await Deno.readFile(
+			new URL('../fixtures/mail/otp-four-digit.eml', import.meta.url),
+		);
+		server.append('INBOX', raw);
+		const first = await poll(connector(server.port, dataDir));
+		const otpDoc = upserts(first).filter((doc) => doc != null).find((doc) =>
+			(doc.metadata as Record<string, unknown>).category === 'otp'
+		);
+		assert(otpDoc);
+		assertEquals(otpDoc.hide_from_search, true);
+		const state = first.at(-1)?.state as {
+			otpNoise: { id: string; emittedAt: string }[];
+		};
+		assertEquals(state.otpNoise.length, 1);
+		state.otpNoise[0].emittedAt = '2026-12-01T00:00:00.000Z';
+		const second = await poll(connector(server.port, dataDir, state));
+		assert(deletes(second).includes(otpDoc.id));
+		const third = await poll(
+			connector(server.port, dataDir, second.at(-1)?.state),
+		);
+		assert(!deletes(third).includes(otpDoc.id));
+		assert(!allUpserts(first).some((doc) => doc?.doc_type === 'mail:thread'));
+		const replayState = second.at(-1)?.state as {
+			folders: Record<
+				string,
+				{ lastUid: number; backfill?: { active: boolean } }
+			>;
+		};
+		replayState.folders.INBOX.lastUid = 0;
+		if (replayState.folders.INBOX.backfill) {
+			replayState.folders.INBOX.backfill.active = false;
+		}
+		const replay = await poll(connector(server.port, dataDir, replayState));
+		assert(!allUpserts(replay).some((doc) => doc?.id === otpDoc.id));
+	} finally {
+		await server.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('threads: message-id dedupe survives UIDVALIDITY reset', () => {
+	const state = { v: 1, folders: {} } as never;
+	const first = {
+		id: 'mail:a',
+		title: 't',
+		doc_updated_at: '2026-12-07T00:00:00.000Z',
+		metadata: { thread_id: 't1', thread_subject: 'S', message_id: '<m1>' },
+	} as never;
+	const second = {
+		id: 'mail:b',
+		title: 't',
+		doc_updated_at: '2026-12-08T00:00:00.000Z',
+		metadata: { thread_id: 't1', thread_subject: 'S', message_id: '<m1>' },
+	} as never;
+	__testing.attachThread(first, state);
+	__testing.attachThread(second, state);
+	const threads =
+		(state as { threads: Record<string, { count: number }> }).threads;
+	assertEquals(threads.t1.count, 1);
+});
+
+Deno.test('threads: per-thread 50 and global 20000 id budget', () => {
+	const state = { v: 1, folders: {}, threads: {} } as never;
+	for (let t = 0; t < 401; t += 1) {
+		const thread = {
+			subject: 's',
+			count: 50,
+			lastDate: '2026-01-01T00:00:00.000Z',
+			ids: [] as string[],
+		};
+		for (let i = 0; i < 50; i += 1) thread.ids.push(`m${t}-${i}`);
+		(state as { threads: Record<string, typeof thread> }).threads[t] = thread;
+	}
+	const fresh = {
+		id: 'mail:new',
+		title: 't',
+		doc_updated_at: '2026-12-07T00:00:00.000Z',
+		metadata: { thread_id: 'new', thread_subject: 'N', message_id: '<new>' },
+	} as never;
+	__testing.attachThread(fresh, state);
+	const total = Object.values(
+		(state as { threads: Record<string, { ids?: string[] }> }).threads,
+	).reduce((sum, thread) => sum + (thread.ids?.length ?? 0), 0);
+	assert(total <= 20_000);
+	const single = Object.values(
+		(state as { threads: Record<string, { ids?: string[] }> }).threads,
+	).find((thread) => thread.ids && thread.ids.length > 50);
+	assertEquals(single, undefined);
+});
+
+Deno.test('threads: parent id, count updates and 2000 cap', () => {
+	const state = { v: 1, folders: {} } as {
+		threads?: Record<
+			string,
+			{ subject: string; count: number; lastDate: string }
+		>;
+	};
+	const doc = {
+		id: 'mail:x',
+		title: 't',
+		doc_updated_at: '2026-12-07T00:00:00.000Z',
+		metadata: { thread_id: 'abc', thread_subject: '话题' },
+	} as never;
+	assertEquals(__testing.attachThread(doc, state as never), 'abc');
+	assertEquals(__testing.attachThread(doc, state as never), 'abc');
+	assertEquals(state.threads?.abc.count, 1, 'replay must not double count');
+	const second = {
+		id: 'mail:z',
+		title: 't',
+		doc_updated_at: '2026-12-08T00:00:00.000Z',
+		metadata: { thread_id: 'abc', thread_subject: '话题' },
+	} as never;
+	__testing.attachThread(second, state as never);
+	assertEquals(state.threads?.abc.count, 2);
+	assertEquals((doc as { parent_id?: string }).parent_id, 'mail:thread:abc');
+	const parent = __testing.threadDoc('abc', state.threads!.abc);
+	assertEquals(parent.doc_type, 'mail:thread');
+	assert(parent.content?.includes('2 封'));
+	state.threads = {};
+	for (let i = 0; i < 2000; i += 1) {
+		state.threads[`t${i}`] = {
+			subject: 's',
+			count: 1,
+			lastDate: '2026-01-01T00:00:00.000Z',
+		};
+	}
+	const fresh = {
+		id: 'mail:y',
+		title: 't',
+		doc_updated_at: '2026-12-07T00:00:00.000Z',
+		metadata: { thread_id: 'new', thread_subject: '新' },
+	} as never;
+	__testing.attachThread(fresh, state as never);
+	assertEquals(Object.keys(state.threads).length, 2000);
+	assert(Object.hasOwn(state.threads, 'new'));
+});
+
 Deno.test('config: provider preset and duplicate accounts', () => {
 	const base = {
 		server: '',
@@ -897,4 +1116,27 @@ Deno.test('config: provider preset and duplicate accounts', () => {
 		p2_provider: 'off',
 	} as unknown as ManifestConfig);
 	assertEquals(off.accounts.length, 1);
+});
+Deno.test('diagnostics: all-failed poll keeps the same timestamp', () => {
+	const state = { v: 1, folders: {} } as never;
+	const doc1 = {
+		id: 'mail:diagnostics',
+		title: 't',
+		content: 'same',
+		doc_updated_at: '1970-01-01T00:00:00.000Z',
+		metadata: {},
+	};
+	const doc2 = { ...doc1 };
+	const first = __testing.stabilizeDiagnostics(
+		state,
+		doc1 as never,
+		'2026-12-08T00:00:00.000Z',
+	);
+	const second = __testing.stabilizeDiagnostics(
+		state,
+		doc2 as never,
+		'2026-12-08T01:00:00.000Z',
+	);
+	assertEquals(first.doc_updated_at, second.doc_updated_at);
+	assertEquals(second.doc_updated_at, '1970-01-01T00:00:00.000Z');
 });
