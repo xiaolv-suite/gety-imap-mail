@@ -1,0 +1,20 @@
+From: invoice@example.com
+To: demo@example.com
+Subject: 附件脱敏测试
+Date: Mon, 07 Dec 2026 10:00:00 +0800
+Message-ID: <redact-attachment@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="BOUNDARY"
+
+--BOUNDARY
+Content-Type: text/plain; charset=utf-8
+
+请查收附件。
+
+--BOUNDARY
+Content-Type: text/plain; name="4111111111111111.txt"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="4111111111111111.txt"
+
+5Y2h5Y+3IDQxMTExMTExMTExMTExMTEg6aqM6K+B56CBIDQ4MjkxMyDlj5Hnpajlj7cgMjYzMzIwMDAwMTA2OTIxNDM1NjYg5pel5pyfIDIwMjYtMTItMDc=
+--BOUNDARY--

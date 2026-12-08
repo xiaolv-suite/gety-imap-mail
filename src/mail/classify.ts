@@ -2,6 +2,7 @@ import type { EmailMetadata, ParsedEmail } from './parse/types.ts';
 
 export const CATEGORIES = [
 	'bill',
+	'invoice',
 	'otp',
 	'notification',
 	'newsletter',
@@ -23,6 +24,7 @@ export interface Classification {
 
 const CATEGORY_LABELS: Record<Category, string> = {
 	bill: '账单',
+	invoice: '发票',
 	otp: '验证码',
 	notification: '通知',
 	newsletter: '订阅',
@@ -32,10 +34,23 @@ const CATEGORY_LABELS: Record<Category, string> = {
 	other: '其他',
 };
 
-const BILL_SUBJECT =
-	/账单|发票|收据|对账单|扣款|支付成功|付款成功|invoice|receipt|billing|payment|order confirmation|your order/i;
+/** 发件人域/名称里的银行、支付、信用卡机构。 */
 const BILL_DOMAIN =
-	/alipay|wechat|unionpay|bank|visa|mastercard|amazon|taobao|tmall|jd\.com|stripe|paypal/i;
+	/alipay|wechat|unionpay|bank|visa|mastercard|amex|citibank|chase|cmbchina|icbc|ccb\.com|abchina|boc\.cn|pingan|spdb|cebbank|citic|cmbc|paypal|stripe|credit\s*card|平安|招商|工商|建设银行|中国银行|交通银行|浦发|中信|民生|光大|兴业/i;
+/** 发票/报销类发件人域。 */
+const INVOICE_DOMAIN =
+	/invoice|billing|fapiao|tax|rails\.com\.cn|12306|amap|feizhu|sinopec|didi|滴滴|高德|飞猪|石化|铁路/i;
+
+const BILL_SUBJECT =
+	/账单|对账单|电子账单|statement|billing statement|credit card statement/i;
+const BILL_SUBJECT_HINT = /信用卡|credit\s*card/i;
+const BILL_DETAIL =
+	/本期应还|应还金额|本期账单|最低还款|本期最低|到期还款|还款日|账单周期|对账周期|statement period|total due|amount due|minimum payment|current balance|new balance/i;
+const INVOICE_SUBJECT =
+	/电子发票|发票通知|发票|报销凭证|开票|invoice|receipt|tax invoice/i;
+const INVOICE_DETAIL =
+	/电子发票|发票号码|发票号|发票代码|开票日期|开票金额|合计金额|价税合计|报销凭证|行程单|invoice\s*(?:#|no\.?|number)|tax invoice/i;
+const INVOICE_ATTACHMENT = /发票|行程单|报销凭证|invoice|receipt/i;
 const OTP_WORD =
 	/验证码|校验码|动态码|安全码|verification code|security code|one-time code|one time code|\botp\b/i;
 const OTP_CODE = /(?<!\d)\d{4,8}(?!\d)/;
@@ -46,15 +61,19 @@ const NOTICE_SUBJECT =
 const NEWSLETTER_SUBJECT =
 	/周刊|简报|日报|订阅|精选|digest|weekly|newsletter|issue\s*#?\d+/i;
 const MARKETING_SUBJECT =
-	/促销|优惠|折扣|限时|领取|抽奖|特价|sale|promo|offer|coupon|deal|低至/i;
+	/促销|优惠|折扣|限时|领取|抽奖|特价|sale|promo|offer|coupon|deal|低至|黑五|black friday/i;
 const UNSUBSCRIBE = /退订|取消订阅|unsubscribe|manage preferences/i;
+const BULK_SENDER =
+	/no-?reply|noreply|notice|notification|system|service|billing|invoice|support|mailer|news|promo|marketing|digest|info|auto|do-?not-?reply/i;
 const BILL_AMOUNT =
-	/(?:[¥￥$€£]\s?[\d,]+(?:\.\d{1,2})?|(?:金额|total|amount|应付|实付)[:：]?\s*[¥￥$€£]?\s?[\d,]+(?:\.\d{1,2})?)/i;
-const ORDER_ID =
-	/(?:订单号|订单编号|order\s*(?:#|no\.?|number)|invoice\s*(?:#|no\.?)|交易号)[:：\s#]*[A-Z0-9-]{4,}/i;
+	/(?:[¥￥$€£]\s?-?[\d,]+(?:\.\d{1,2})?|(?:金额|total|amount|应付|实付)[:：]?\s*[¥￥$€£]?\s?-?[\d,]+(?:\.\d{1,2})?)/i;
 const DUE_DATE =
 	/(?:到期|还款日|截止|due(?:\s*date)?|payment due)[:：\s]*\d{4}[-/年]\d{1,2}[-/月]\d{1,2}/i;
+const ORDER_ID =
+	/(?:订单号|订单编号|order\s*(?:#|no\.?|number)|invoice\s*(?:#|no\.?)|交易号)[:：\s#]*[A-Z0-9-]{4,}/i;
 const PROMO_SOFT = /低至|起价|优惠|促销|限时|折扣|退订|unsubscribe/i;
+const CARD_LAST4 =
+	/(?:\*{4}[ -]?){3}\s?(\d{4})|(?:尾号|ending(?:\s*in)?|last\s*4|后四位)[^0-9]{0,8}(\d{4})/i;
 
 function textOf(parsed: ParsedEmail): string {
 	return `${parsed.metadata.subject}\n${parsed.content}`;
@@ -71,9 +90,64 @@ function hasIcs(metadata: EmailMetadata): boolean {
 	);
 }
 
+function attachmentNames(metadata: EmailMetadata): string {
+	return metadata.attachments.map((item) => item.filename).join('\n');
+}
+
+function invoiceScore(
+	subject: string,
+	text: string,
+	metadata: EmailMetadata,
+	from: string,
+): number {
+	let score = 0;
+	if (INVOICE_SUBJECT.test(subject)) score += 70;
+	if (INVOICE_DOMAIN.test(from)) score += 20;
+	if (INVOICE_DETAIL.test(text)) score += 30;
+	if (INVOICE_ATTACHMENT.test(attachmentNames(metadata))) score += 25;
+	if (/发票号码|发票号|invoice\s*(?:#|no\.?)|开票金额/i.test(text)) {
+		score += 15;
+	}
+	if (BILL_AMOUNT.test(text)) score += 10;
+	return score;
+}
+
+function billScore(
+	subject: string,
+	text: string,
+	metadata: EmailMetadata,
+	from: string,
+): number {
+	let score = 0;
+	// “账单优惠来了”这类营销主题不能仅凭“账单”二字拿到账单基础分。
+	const promoSubject = MARKETING_SUBJECT.test(subject) &&
+		!BILL_DETAIL.test(text);
+	if (BILL_SUBJECT.test(subject) && !promoSubject) score += 65;
+	if (BILL_SUBJECT_HINT.test(subject)) score += 15;
+	if (BILL_DOMAIN.test(from)) score += 25;
+	if (BILL_DETAIL.test(text)) score += 30;
+	if (BILL_AMOUNT.test(text)) score += 15;
+	if (DUE_DATE.test(text)) score += 15;
+	if (ORDER_ID.test(text)) score += 10;
+	if (CARD_LAST4.test(text)) score += 10;
+	if (PROMO_SOFT.test(text) && !ORDER_ID.test(text)) score -= 30;
+	if (
+		metadata.attachments.some((item) =>
+			/statement|账单|对账单/i.test(item.filename)
+		)
+	) {
+		score += 10;
+	}
+	return score;
+}
+
 /**
  * 规则化邮件分类。无 AI / 无网络；最高分 ≥60 且领先第二名 ≥20 才应用专用模板，
  * 否则回退 other（confidence=low，保留候选分）。
+ *
+ * 账单（bill）与电子发票（invoice）是两条独立链路：信用卡/银行对账单进 bill，
+ * 12306/高德/飞猪/中石化等发票与报销凭证进 invoice，避免“发票通知”被通知或
+ * 个人模板抢走。
  */
 export function classifyEmail(parsed: ParsedEmail): Classification {
 	const metadata = parsed.metadata;
@@ -83,6 +157,7 @@ export function classifyEmail(parsed: ParsedEmail): Classification {
 	const links = linkCount(text);
 	const scores: Record<Category, number> = {
 		bill: 0,
+		invoice: 0,
 		otp: 0,
 		notification: 0,
 		newsletter: 0,
@@ -97,18 +172,22 @@ export function classifyEmail(parsed: ParsedEmail): Classification {
 		reasons.push(`${CATEGORY_LABELS[category]}+${points}:${reason}`);
 	};
 
-	if (OTP_WORD.test(text) && OTP_CODE.test(text)) {
+	const invoiceStrong = INVOICE_SUBJECT.test(subject) ||
+		INVOICE_DETAIL.test(text) ||
+		INVOICE_ATTACHMENT.test(attachmentNames(metadata));
+	const billStrong = BILL_SUBJECT.test(subject) || BILL_DETAIL.test(text);
+	// “校验码”在发票里也可能出现；发票/账单主题下不让 OTP 抢走。
+	const otpBlocked = INVOICE_SUBJECT.test(subject) ||
+		BILL_SUBJECT.test(subject);
+	if (!otpBlocked && OTP_WORD.test(text) && OTP_CODE.test(text)) {
 		add('otp', 70, '验证码关键词+4-8位数字');
 		if (text.length < 800) add('otp', 15, '短文本');
 	}
-	if (BILL_SUBJECT.test(subject)) add('bill', 60, '账单主题');
-	if (BILL_DOMAIN.test(from)) add('bill', 25, '支付/银行/电商域');
-	if (BILL_AMOUNT.test(text)) add('bill', 15, '金额');
-	if (ORDER_ID.test(text)) add('bill', 15, '订单号');
-	if (DUE_DATE.test(text)) add('bill', 15, '到期/还款日');
-	if (PROMO_SOFT.test(text) && !ORDER_ID.test(text)) {
-		add('bill', -30, '促销语境且无订单号');
-	}
+
+	const invoice = invoiceScore(subject, text, metadata, from);
+	if (invoice > 0) add('invoice', invoice, '发票/报销凭证信号');
+	const bill = billScore(subject, text, metadata, from);
+	if (bill > 0) add('bill', bill, '账单/还款信号');
 
 	if (hasIcs(metadata)) add('calendar', 70, 'ICS 附件');
 	if (CALENDAR_SUBJECT.test(subject)) add('calendar', 50, '日程/邀请主题');
@@ -121,9 +200,7 @@ export function classifyEmail(parsed: ParsedEmail): Classification {
 	}
 
 	if (NOTICE_SUBJECT.test(subject)) add('notification', 55, '通知主题');
-	if (/no-?reply|notice|system|service/i.test(from)) {
-		add('notification', 15, '系统/通知发件域');
-	}
+	if (BULK_SENDER.test(from)) add('notification', 15, '系统/通知发件域');
 	if (BILL_DOMAIN.test(from)) add('notification', 15, '银行/服务域');
 	if (
 		/(?:单号|tracking|预计|deadline|截止|到期)[:：]?\s*[A-Z0-9-]{4,}/i.test(
@@ -156,8 +233,17 @@ export function classifyEmail(parsed: ParsedEmail): Classification {
 	add('personal', 45, '默认个人/工作');
 	if (metadata.to.length > 0) add('personal', 10, '直接收件人');
 	if (!UNSUBSCRIBE.test(text)) add('personal', 10, '无退订头/文案');
-	if (metadata.in_reply_to) add('personal', 20, '回复线程');
+	if (metadata.in_reply_to) add('personal', 25, '回复线程');
 	if ((metadata.references ?? []).length > 0) add('personal', 5, 'References');
+	// 系统/批量发件人不是私人往来；否则 30 封账单会被 personal 的 65 分拖入回退。
+	if (BULK_SENDER.test(from)) add('personal', -30, '系统/批量发件人');
+	if (
+		/(?:系统邮件|邮件由系统|请勿回复|do not reply|此邮件由)/i.test(text)
+	) {
+		add('personal', -25, '系统邮件声明');
+	}
+	if (UNSUBSCRIBE.test(text)) add('personal', -25, '退订入口');
+	if (invoiceStrong || billStrong) add('personal', -15, '账单/发票语境');
 
 	const candidates = (Object.entries(scores) as [Category, number][])
 		.filter(([category]) => category !== 'other')

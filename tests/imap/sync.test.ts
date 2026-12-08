@@ -1,4 +1,9 @@
-import { assert, assertEquals, assertRejects } from 'jsr:@std/assert@1';
+import {
+	assert,
+	assertEquals,
+	assertRejects,
+	assertStringIncludes,
+} from 'jsr:@std/assert@1';
 import { startFakeImap } from '../../dev/fake-imap/server.ts';
 import ImapMailConnector, { __testing } from '../../src/index.ts';
 import type { ManifestConfig } from '../../src/gen/manifest.d.ts';
@@ -360,7 +365,91 @@ Deno.test('sync: three account slots sync independently', async () => {
 	}
 });
 
-Deno.test('sync: account error names the slot', async () => {
+Deno.test('sync: 单账号失败不拖垮整轮，日志脱敏并保留成功账号', async () => {
+	const first = await startFakeImap({
+		tls: { cert, key },
+		username: 'one@example.com',
+		password: 'one-token',
+	});
+	const second = await startFakeImap({
+		tls: { cert, key },
+		username: 'two@example.com',
+		password: 'two-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	const logs: string[] = [];
+	const originalInfo = console.info;
+	console.info = (...args: unknown[]) => {
+		logs.push(args.map(String).join(' '));
+	};
+	try {
+		first.append('INBOX', 'Subject: ok\r\n\r\nok');
+		const instance = connector(first.port, dataDir, null, 200, {
+			username: 'one@example.com',
+			password: 'one-token',
+			p2_provider: 'custom',
+			p2_server: `127.0.0.1:${second.port}`,
+			p2_username: 'two@example.com',
+			p2_password: 'wrong-token',
+		});
+		const results = await poll(instance);
+		assertEquals(upserts(results).length, 1);
+		const state = results.at(-1)?.state as {
+			folders: Record<string, unknown>;
+		};
+		assert(Object.hasOwn(state.folders, 'INBOX'));
+		const joined = logs.join('\n');
+		assertStringIncludes(joined, '账号2 失败');
+		assertStringIncludes(joined, '账号1 ok');
+		assertEquals(joined.includes('wrong-token'), false);
+	} finally {
+		console.info = originalInfo;
+		await first.close();
+		await second.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('sync: 全部账号失败才 throw，且错误含账号信息', async () => {
+	const first = await startFakeImap({
+		tls: { cert, key },
+		username: 'one@example.com',
+		password: 'one-token',
+	});
+	const second = await startFakeImap({
+		tls: { cert, key },
+		username: 'two@example.com',
+		password: 'two-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	const logs: string[] = [];
+	const originalInfo = console.info;
+	console.info = (...args: unknown[]) => {
+		logs.push(args.map(String).join(' '));
+	};
+	try {
+		const instance = connector(first.port, dataDir, null, 200, {
+			username: 'one@example.com',
+			password: 'bad-one',
+			p2_provider: 'custom',
+			p2_server: `127.0.0.1:${second.port}`,
+			p2_username: 'two@example.com',
+			p2_password: 'bad-two',
+		});
+		await assertRejects(() => poll(instance), Error, '全部 2 个账号同步失败');
+		const joined = logs.join('\n');
+		assertStringIncludes(joined, 'IMAP: poll done;');
+		assertEquals(joined.includes('bad-one'), false);
+		assertEquals(joined.includes('bad-two'), false);
+	} finally {
+		console.info = originalInfo;
+		await first.close();
+		await second.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('sync: 失败账号下轮从原 UID 重投且不重复文档', async () => {
 	const first = await startFakeImap({
 		tls: { cert, key },
 		username: 'one@example.com',
@@ -373,19 +462,76 @@ Deno.test('sync: account error names the slot', async () => {
 	});
 	const dataDir = await Deno.makeTempDir();
 	try {
-		first.append('INBOX', 'Subject: ok\r\n\r\nok');
-		const instance = connector(first.port, dataDir, null, 200, {
+		first.append('INBOX', 'Subject: one\r\n\r\nfirst');
+		second.append('INBOX', 'Subject: two\r\n\r\nsecond');
+		const firstResults = await poll(connector(first.port, dataDir, null, 200, {
 			username: 'one@example.com',
 			password: 'one-token',
 			p2_provider: 'custom',
 			p2_server: `127.0.0.1:${second.port}`,
 			p2_username: 'two@example.com',
 			p2_password: 'wrong-token',
-		});
-		await assertRejects(() => poll(instance), Error, '账号 2');
+		}));
+		const firstIds = upserts(firstResults).map((doc) => doc?.id ?? '');
+		const firstState = firstResults.at(-1)?.state;
+
+		const secondResults = await poll(connector(
+			first.port,
+			dataDir,
+			firstState,
+			200,
+			{
+				username: 'one@example.com',
+				password: 'one-token',
+				p2_provider: 'custom',
+				p2_server: `127.0.0.1:${second.port}`,
+				p2_username: 'two@example.com',
+				p2_password: 'two-token',
+			},
+		));
+		const secondDocs = upserts(secondResults).filter((doc) => doc != null);
+		assertEquals(secondDocs.length, 1);
+		assertEquals(
+			(secondDocs[0].metadata as Record<string, unknown>).account_slot,
+			2,
+		);
+		assert(!firstIds.includes(secondDocs[0].id));
+		const allIds = [...firstIds, secondDocs[0].id];
+		assertEquals(new Set(allIds).size, allIds.length);
 	} finally {
 		await first.close();
 		await second.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('sync: abort 不被吞成账号失败', async () => {
+	const server = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	const logs: string[] = [];
+	const originalInfo = console.info;
+	console.info = (...args: unknown[]) => {
+		logs.push(args.map(String).join(' '));
+	};
+	try {
+		const instance = connector(server.port, dataDir);
+		(instance as unknown as { signal: AbortSignal }).signal = AbortSignal
+			.abort();
+		let thrown: unknown = null;
+		try {
+			await poll(instance);
+		} catch (error) {
+			thrown = error;
+		}
+		assertEquals((thrown as Error | null)?.name, 'AbortError');
+		assertEquals(logs.some((line) => line.includes('失败')), false);
+	} finally {
+		console.info = originalInfo;
+		await server.close();
 		await Deno.remove(dataDir, { recursive: true });
 	}
 });
@@ -450,6 +596,183 @@ Deno.test('sync: connection errors map to the actionable message', async () => {
 			'无法连接 127.0.0.1',
 		);
 	} finally {
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('sync: extracts text attachments and lists all names', async () => {
+	const server = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		const raw = await Deno.readFile(
+			new URL('../fixtures/mail/mixed-attachments.eml', import.meta.url),
+		);
+		server.append('INBOX', raw);
+		const results = await poll(connector(server.port, dataDir));
+		const docs = upserts(results).filter((doc) => doc != null);
+		assertEquals(docs.length, 1);
+		const content = docs[0].content ?? '';
+		assert(content.includes('## 附件'));
+		assert(content.includes('报价.csv'));
+		assert(content.includes('logo.png'));
+		assert(content.includes('类型不支持提取'));
+		const names = (docs[0].metadata as Record<string, unknown>)
+			.attachment_names as string[];
+		assertEquals(names, ['报价.csv', 'logo.png']);
+	} finally {
+		await server.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('sync: extract_attachments=false lists names without text', async () => {
+	const server = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		const raw = await Deno.readFile(
+			new URL('../fixtures/mail/mixed-attachments.eml', import.meta.url),
+		);
+		server.append('INBOX', raw);
+		const results = await poll(connector(server.port, dataDir, null, 200, {
+			extract_attachments: false,
+		}));
+		const docs = upserts(results).filter((doc) => doc != null);
+		const content = docs[0].content ?? '';
+		assert(content.includes('报价.csv'));
+		assert(!content.includes('### 报价.csv 文本'));
+	} finally {
+		await server.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('sync: extracts PDF invoice text into content', async () => {
+	const server = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		const raw = await Deno.readFile(
+			new URL('../fixtures/mail/pdf-attachment.eml', import.meta.url),
+		);
+		server.append('INBOX', raw);
+		const results = await poll(connector(server.port, dataDir));
+		const docs = upserts(results).filter((doc) => doc != null);
+		const content = docs[0].content ?? '';
+		assert(content.includes('Invoice INV-2026-001'));
+		assert(content.includes('invoice.pdf'));
+	} finally {
+		await server.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('sync: disabled XLSX shows the v0.3.1 note', async () => {
+	const server = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		const raw = await Deno.readFile(
+			new URL('../fixtures/mail/xlsx-attachment.eml', import.meta.url),
+		);
+		server.append('INBOX', raw);
+		const results = await poll(connector(server.port, dataDir));
+		const docs = upserts(results).filter((doc) => doc != null);
+		const content = docs[0].content ?? '';
+		assert(content.includes('sheet.xlsx'));
+		assert(content.includes('v0.3.1 再开'));
+	} finally {
+		await server.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('sync: attachment text and names are redacted', async () => {
+	const server = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		const raw = await Deno.readFile(
+			new URL('../fixtures/mail/redact-attachment.eml', import.meta.url),
+		);
+		server.append('INBOX', raw);
+		const results = await poll(connector(server.port, dataDir));
+		const docs = upserts(results).filter((doc) => doc != null);
+		const payload = JSON.stringify(docs[0]);
+		assert(!payload.includes('4111111111111111'), 'card number leaked');
+		assert(!payload.includes('482913'), 'OTP leaked');
+		assert(payload.includes('26332000010692143566'), 'invoice number kept');
+		assert(payload.includes('2026-12-07'), 'date kept');
+	} finally {
+		await server.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('sync: OTP attachment redacts card and OTP, keeps invoice/date', async () => {
+	const server = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		const raw = await Deno.readFile(
+			new URL(
+				'../fixtures/mail/otp-redact-attachment.eml',
+				import.meta.url,
+			),
+		);
+		server.append('INBOX', raw);
+		const results = await poll(connector(server.port, dataDir));
+		const docs = upserts(results).filter((doc) => doc != null);
+		const payload = JSON.stringify(docs[0]);
+		assert(!payload.includes('4111111111111111'), 'card number leaked');
+		assert(!payload.includes('482913'), 'OTP leaked');
+		assert(payload.includes('26332000010692143566'), 'invoice number kept');
+		assert(payload.includes('2026-12-07'), 'date kept');
+	} finally {
+		await server.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('sync: four-digit OTP and invalid dates are redacted', async () => {
+	const server = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		const raw = await Deno.readFile(
+			new URL('../fixtures/mail/otp-four-digit.eml', import.meta.url),
+		);
+		server.append('INBOX', raw);
+		const results = await poll(connector(server.port, dataDir));
+		const docs = upserts(results).filter((doc) => doc != null);
+		const payload = JSON.stringify(docs[0]);
+		assert(!payload.includes('2025'), 'four-digit OTP/invalid date leaked');
+		assert(payload.includes('2026-12-07'), 'valid date kept');
+		assert(payload.includes('26332000010692143566'), 'invoice number kept');
+	} finally {
+		await server.close();
 		await Deno.remove(dataDir, { recursive: true });
 	}
 });

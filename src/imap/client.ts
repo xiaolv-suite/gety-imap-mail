@@ -72,12 +72,28 @@ export class ImapError extends Error {
 	readonly response?: ImapResponse;
 
 	constructor(message: string, options: ImapErrorOptions = {}) {
-		super(message);
+		const sensitive = isCredentialCommand(options.command);
+		super(sensitive ? redactImapCredentials(message) : message);
 		this.name = 'ImapError';
-		this.command = options.command;
+		this.command = sensitive
+			? redactImapCredentials(options.command ?? '')
+			: options.command;
 		this.status = options.response?.status;
-		this.response = options.response;
+		this.response = sensitive ? undefined : options.response;
 	}
+}
+
+function isCredentialCommand(command: string | undefined): boolean {
+	return typeof command === 'string' &&
+		/^\s*(?:LOGIN|AUTHENTICATE)\b/i.test(command);
+}
+
+/** 把 LOGIN/AUTHENTICATE 后面的账号与凭据替换为 ***。 */
+function redactImapCredentials(text: string): string {
+	return text.replace(
+		/\b(LOGIN|AUTHENTICATE)\b[^\r\n]*/gi,
+		(_match, verb: string) => `${verb.toUpperCase()} "***" "***"`,
+	);
 }
 
 export class ImapTimeoutError extends ImapError {

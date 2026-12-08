@@ -33,6 +33,11 @@ import type { MailFolder } from './imap/provider.ts';
 import { parseServer, resolveFolder } from './imap/provider.ts';
 import { parseEmail } from './mail/parse/index.ts';
 import { renderEmail, sanitizeEmailSubject } from './mail/templates/index.ts';
+import { redactSensitive } from './mail/templates/redact.ts';
+import {
+	extractAttachments,
+	type ExtractedAttachment,
+} from './mail/attachments/index.ts';
 import {
 	docIdsForUids,
 	emptySnapshot,
@@ -78,6 +83,7 @@ interface AccountConfig {
 
 interface NormalizedConfig {
 	accounts: AccountConfig[];
+	extractAttachments: boolean;
 	folders: string[];
 	sinceDays: number;
 	maxMessages: number;
@@ -100,10 +106,12 @@ export default class ImapMailConnector
 		const config = normalizeConfig(this.config);
 		const state = normalizeState(this.lastState);
 		const signal = this.signal;
+		const failures: Array<{ slot: number; username: string; message: string }> =
+			[];
 
 		for (const account of config.accounts) {
 			signal.throwIfAborted();
-			let session: ImapSession;
+			let session: ImapSession | null = null;
 			try {
 				session = await ImapSession.open({
 					server: `${account.host}:${account.port}`,
@@ -114,10 +122,6 @@ export default class ImapMailConnector
 					appVersion: config.appVersion,
 					signal,
 				});
-			} catch (error) {
-				throw accountError(account, error);
-			}
-			try {
 				const folders = await session.list();
 				// 每个账号一份预算，跨该账号的所有文件夹共用。
 				const budget = { remaining: config.maxMessages };
@@ -152,17 +156,45 @@ export default class ImapMailConnector
 					);
 				}
 			} catch (error) {
-				throw accountError(account, error);
+				if (signal.aborted) throw error;
+				const wrapped = accountError(account, error);
+				const message = sanitizePollError(wrapped.message);
+				failures.push({
+					slot: account.slot,
+					username: account.username,
+					message,
+				});
+				console.info(
+					`IMAP: 账号 ${account.slot}（${account.username}）失败：${message}`,
+				);
 			} finally {
-				await session.close();
+				await session?.close().catch(() => undefined);
 			}
 		}
 
+		const summary = config.accounts.map((account) => {
+			const failed = failures.find((item) => item.slot === account.slot);
+			return failed
+				? `账号${account.slot} 失败: ${failed.message}`
+				: `账号${account.slot} ok`;
+		}).join(', ');
 		console.info(
-			`IMAP: poll done, ${config.accounts.length} account(s), state ${
-				estimateStateBytes(state)
-			} bytes`,
+			`IMAP: poll done; ${summary}; state ${estimateStateBytes(state)} bytes`,
 		);
+
+		if (
+			config.accounts.length > 0 &&
+			failures.length === config.accounts.length
+		) {
+			throw new Error(
+				`全部 ${config.accounts.length} 个账号同步失败：${
+					failures.map((item) =>
+						`账号 ${item.slot}（${item.username}）：${item.message}`
+					).join('；')
+				}`,
+			);
+		}
+
 		yield { updates: [], state };
 	}
 
@@ -292,6 +324,7 @@ export default class ImapMailConnector
 				wire,
 				validity,
 				account,
+				config,
 				batch,
 			);
 			if (built.updates.length > 0) yield { updates: built.updates };
@@ -326,6 +359,7 @@ export default class ImapMailConnector
 					wire,
 					validity,
 					account,
+					config,
 					batch,
 				);
 				if (built.updates.length > 0) {
@@ -446,6 +480,7 @@ export default class ImapMailConnector
 		folder: string,
 		uidValidity: string,
 		account: AccountConfig,
+		config: NormalizedConfig,
 		uids: readonly number[],
 	): Promise<{
 		updates: DocUpdate[];
@@ -492,7 +527,7 @@ export default class ImapMailConnector
 				uid,
 			);
 			const doc = await this.#buildDoc(
-				{ id, folder, uidValidity, account, meta },
+				{ id, folder, uidValidity, account, config, meta },
 				rawMap.get(uid),
 				headerMap.get(uid),
 			);
@@ -508,12 +543,13 @@ export default class ImapMailConnector
 			folder: string;
 			uidValidity: string;
 			account: AccountConfig;
+			config: NormalizedConfig;
 			meta: MessageMeta;
 		},
 		raw?: Uint8Array,
 		header?: Uint8Array,
 	): Promise<WireDoc> {
-		const { id, folder, uidValidity, account, meta } = context;
+		const { id, folder, uidValidity, account, config, meta } = context;
 		const updatedAt = Number.isNaN(meta.internalDate.getTime())
 			? new Date().toISOString()
 			: meta.internalDate.toISOString();
@@ -536,16 +572,61 @@ export default class ImapMailConnector
 					accountId: account.accountId,
 				});
 				const rendered = renderEmail(parsed);
+				const attachments = parsed.metadata.attachments ?? [];
+				const extracted = config.extractAttachments && attachments.length > 0
+					? await extractAttachmentTexts(raw)
+					: [];
+				const category = String(
+					(rendered.metadata as unknown as Record<string, unknown>).category ??
+						'other',
+				);
+				const sanitize = (value: string): string =>
+					category === 'otp'
+						? hideOtpPreservingDates(
+							redactSensitive(maskCardLikeNumbers(value)).text,
+						)
+						: redactSensitive(maskCardLikeNumbers(value)).text;
+				const sanitizeName = (value: string): string =>
+					category === 'otp'
+						? hideOtpPreservingDates(
+							redactSensitive(maskCardLikeNumbers(value)).text,
+						)
+						: redactSensitive(maskCardLikeNumbers(value)).text;
+				const safeAttachments = attachments.map((attachment) => ({
+					...attachment,
+					filename: sanitizeName(attachment.filename),
+				}));
+				const safeExtracted = extracted.map((item) => ({
+					...item,
+					filename: sanitizeName(item.filename),
+					...(item.text ? { text: sanitize(item.text) } : {}),
+				}));
+				const safeContent = category === 'otp'
+					? hideOtpPreservingDates(rendered.content)
+					: redactSensitive(maskCardLikeNumbers(rendered.content)).text;
+				const content = attachments.length > 0
+					? `${safeContent}\n\n${
+						formatAttachmentSection(safeAttachments, safeExtracted)
+					}`
+					: safeContent;
 				return {
 					id,
 					title: rendered.title,
-					content: rendered.content,
+					content,
 					content_format: 'markdown',
 					doc_updated_at: updatedAt,
 					doc_type: 'mail:message',
 					metadata: asMetadata({
 						...baseMetadata,
 						...rendered.metadata,
+						...(attachments.length > 0
+							? {
+								attachments: safeAttachments,
+								attachment_names: safeAttachments
+									.map((item) => item.filename)
+									.filter(Boolean),
+							}
+							: {}),
 					}),
 				};
 			} catch (error) {
@@ -584,6 +665,151 @@ interface StubExtra {
 	reason: string;
 	detail: string;
 	skipped_large?: boolean;
+}
+
+interface AttachmentMetaLike {
+	filename: string;
+	mime: string;
+	size: number;
+}
+
+/** OTP 文本/文件名：保护合法日期时间，隐藏其余 4–8 位验证码数字。 */
+function hideOtpPreservingDates(value: string): string {
+	const protectedValues: string[] = [];
+	const keep = (match: string): string => {
+		protectedValues.push(match);
+		return `\uE000${protectedValues.length - 1}\uE001`;
+	};
+	let text = value.replace(
+		/\b(\d{4})([-/.])(\d{1,2})\2(\d{1,2})\b/g,
+		(match, _year: string, _sep: string, month: string, day: string) => {
+			const valid = Number(month) >= 1 && Number(month) <= 12 &&
+				Number(day) >= 1 && Number(day) <= 31;
+			return valid ? keep(match) : '[验证码已隐藏]';
+		},
+	);
+	text = text.replace(
+		/\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b/g,
+		(
+			match,
+			hour: string,
+			minute: string,
+			second: string | undefined,
+		) => {
+			const valid = Number(hour) <= 23 && Number(minute) <= 59 &&
+				(second === undefined || Number(second) <= 59);
+			return valid ? keep(match) : '[验证码已隐藏]';
+		},
+	);
+	text = text.replace(/(?<!\d)\d{4,8}(?!\d)/g, '[验证码已隐藏]');
+	return text.replace(
+		/\uE000(\d+)\uE001/g,
+		(_, index: string) => protectedValues[Number(index)] ?? '',
+	);
+}
+
+function maskCardLikeNumbers(value: string): string {
+	return value.replace(/\d{13,19}/g, (digits) => {
+		if (!luhnValid(digits)) return digits;
+		return `${'*'.repeat(digits.length - 4)}${digits.slice(-4)}`;
+	});
+}
+
+function luhnValid(digits: string): boolean {
+	let sum = 0;
+	let double = false;
+	for (let i = digits.length - 1; i >= 0; i -= 1) {
+		let number = Number(digits[i]);
+		if (double) {
+			number *= 2;
+			if (number > 9) number -= 9;
+		}
+		sum += number;
+		double = !double;
+	}
+	return sum % 10 === 0;
+}
+
+const ATTACHMENT_REASONS: Record<string, string> = {
+	'empty': '空附件',
+	'too-large-file': '超过 10MB，未提取',
+	'too-large-total': '附件总量超限，未提取',
+	'attachment-limit': '超过 3 个，仅列名',
+	'unsupported-type': '类型不支持提取',
+	'scanned-pdf': '扫描件无文本',
+	'encrypted-pdf': 'PDF 已加密',
+	'empty-text': '没有可提取文本',
+	'timeout': '提取超时',
+	'extract-failed': '提取失败',
+	'cjk-font-missing': 'PDF 中文提取受限',
+	'xml-preferred': '已用同封 XML 发票提取',
+	'too-large-uncompressed': '附件解压过大，已跳过',
+	'too-many-entries': '附件条目过多，已跳过',
+};
+
+/** 二次解析整封邮件以取附件字节；仅在存在附件且开启提取时调用。 */
+async function extractAttachmentTexts(
+	raw: Uint8Array,
+): Promise<ExtractedAttachment[]> {
+	const email: Email = await PostalMime.parse(raw, {
+		attachmentEncoding: 'base64',
+	} as never);
+	const parts = (email.attachments ?? []).map((item) => ({
+		filename: item.filename ?? '',
+		mime: item.mimeType ?? '',
+		content: attachmentBytes(item.content, item.encoding),
+		...(item.disposition ? { disposition: item.disposition } : {}),
+		...(item.contentId ? { cid: item.contentId } : {}),
+	}));
+	return await extractAttachments(parts, { maxAttachments: 3 });
+}
+
+function attachmentBytes(
+	content: ArrayBuffer | Uint8Array | string,
+	encoding?: 'base64' | 'utf8',
+): Uint8Array {
+	if (typeof content === 'string') {
+		if (encoding === 'base64') {
+			try {
+				const binary = atob(content);
+				const bytes = new Uint8Array(binary.length);
+				for (let i = 0; i < binary.length; i += 1) {
+					bytes[i] = binary.charCodeAt(i);
+				}
+				return bytes;
+			} catch {
+				return new Uint8Array(0);
+			}
+		}
+		return new TextEncoder().encode(content);
+	}
+	if (content instanceof Uint8Array) return content;
+	return new Uint8Array(content);
+}
+
+function formatAttachmentSection(
+	attachments: readonly AttachmentMetaLike[],
+	extracted: readonly ExtractedAttachment[],
+): string {
+	const lines = ['## 附件'];
+	attachments.forEach((attachment, index) => {
+		const item = extracted[index];
+		const label = item?.note
+			? `（${item.note}）`
+			: item?.reason
+			? `（${ATTACHMENT_REASONS[item.reason] ?? '未提取'}）`
+			: '';
+		lines.push(
+			`- ${attachment.filename || '(未命名)'}（${
+				formatBytes(attachment.size)
+			}）${label}`,
+		);
+	});
+	for (const item of extracted) {
+		if (!item.text) continue;
+		lines.push('', `### ${item.filename || '附件'} 文本`, item.text);
+	}
+	return lines.join('\n');
 }
 
 function stubDoc(
@@ -736,11 +962,12 @@ export function normalizeConfig(config: ManifestConfig): NormalizedConfig {
 
 	return {
 		accounts,
+		extractAttachments: config.extract_attachments !== false,
 		folders,
 		sinceDays,
 		maxMessages,
 		verifyTls,
-		appVersion: '0.2.0',
+		appVersion: '0.3.0',
 	};
 }
 
@@ -819,6 +1046,16 @@ function accountError(account: AccountConfig, error: unknown): Error {
 		return error instanceof Error ? error : new Error(message);
 	}
 	return new Error(`${prefix}：${friendlyError(account, message)}`);
+}
+
+/** 汇总日志用：去掉 LOGIN/AUTHENTICATE 后的凭据，并限制长度。 */
+function sanitizePollError(message: string): string {
+	return String(message ?? '')
+		.replace(
+			/(LOGIN|AUTHENTICATE)\s+(?:"[^"]*"|\S+)(?:\s+(?:"[^"]*"|\S+))?/gi,
+			'$1 ***',
+		)
+		.slice(0, 240);
 }
 
 /** 把底层错误映射成 README 的 8 类可操作文案（保留原始信息作为补充）。 */

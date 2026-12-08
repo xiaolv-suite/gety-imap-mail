@@ -30,6 +30,8 @@ import {
 
 const MANIFEST = 'manifest.json';
 const DEFAULT_OUT_DIR = 'release';
+// Shipped with every package (local and tag builds) when present.
+const DEFAULT_INCLUDES = ['THIRD_PARTY_NOTICES.md'];
 // Gety's limits for a Release package.
 const MAX_ZIP_BYTES = 100 * 1024 * 1024;
 const MAX_ENTRIES = 20_000;
@@ -117,8 +119,14 @@ async function pack(
 	if (manifest.icon !== undefined) {
 		await addPath(files, manifest.icon, 'file');
 	}
-	for (const include of includes) {
+	for (const include of new Set([...DEFAULT_INCLUDES, ...includes])) {
+		if (!(await exists(include))) continue;
 		await addPath(files, packagePath(include, '--include'), 'any');
+	}
+	for (const path of DEFAULT_INCLUDES) {
+		if (await exists(path) && !files.has(path)) {
+			fail(`package is missing ${path}`);
+		}
 	}
 
 	const zip = await writeZip(files);
@@ -208,9 +216,24 @@ async function check(dir: string, tag: string | undefined): Promise<void> {
 			fail(`${zipName} is missing ${path}, which ${MANIFEST} references`);
 		}
 	}
+	for (const path of DEFAULT_INCLUDES) {
+		if (!(await exists(path))) continue;
+		const expected = await Deno.readFile(path);
+		const actual = files.get(path);
+		if (actual === undefined) fail(`${zipName} is missing ${path}`);
+		if (!sameBytes(expected, actual)) {
+			fail(`${zipName}'s ${path} differs from the repository file`);
+		}
+	}
 	console.log(
 		`checked ${dir}: ${zipName} has ${files.size} files (${unpackedBytes} bytes), ${MANIFEST} matches, entry ${manifest.entry} present, no symlinks`,
 	);
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
+	return true;
 }
 
 function parseManifest(bytes: Uint8Array): Manifest {

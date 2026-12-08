@@ -1,0 +1,20 @@
+From: invoice@example.com
+To: demo@example.com
+Subject: 表格附件测试
+Date: Mon, 07 Dec 2026 10:00:00 +0800
+Message-ID: <xlsx-fixture@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="BOUNDARY"
+
+--BOUNDARY
+Content-Type: text/plain; charset=utf-8
+
+表格见附件。
+
+--BOUNDARY
+Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet; name="sheet.xlsx"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="sheet.xlsx"
+
+bm90LWEtcmVhbC14bHN4
+--BOUNDARY--

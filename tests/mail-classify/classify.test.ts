@@ -7,6 +7,8 @@ import type {
 import { classifyEmail } from '../../src/mail/classify.ts';
 import { renderEmail } from '../../src/mail/templates/index.ts';
 import { redactSensitive } from '../../src/mail/templates/redact.ts';
+import { formatDate, formatMoney } from '../../src/mail/templates/clean.ts';
+import { REAL_SAMPLES } from './real-samples.ts';
 
 interface FixtureInput {
 	subject: string;
@@ -144,7 +146,7 @@ const disguisedNewsletter = parsed({
 
 const cases: Array<[string, ParsedEmail, string]> = [
 	['CN 银行账单', moneyCard, 'bill'],
-	['EN invoice', invoice, 'bill'],
+	['EN invoice', invoice, 'invoice'],
 	['CN 验证码', otpCN, 'otp'],
 	['EN OTP', otpEN, 'otp'],
 	['物流通知', logistics, 'notification'],
@@ -171,6 +173,27 @@ Deno.test('16 条分类 fixture：类别与分数置信度', () => {
 			assertEquals(result.confidence, 'high', `${name} 应为高置信`);
 		}
 	}
+});
+
+Deno.test('脱敏样本：账单/发票不再落到 other，发票与账单分流', () => {
+	for (const sample of REAL_SAMPLES) {
+		const result = classifyEmail(sample.parsed);
+		assertEquals(
+			result.category,
+			sample.expected,
+			`${sample.name} 分类错误（${result.category}）`,
+		);
+		if (sample.expected !== 'other') {
+			assertEquals(result.confidence, 'high', `${sample.name} 应为高置信`);
+		}
+	}
+
+	const billCount = REAL_SAMPLES.filter((sample) => sample.expected === 'bill')
+		.length;
+	const invoiceCount =
+		REAL_SAMPLES.filter((sample) => sample.expected === 'invoice').length;
+	assertEquals(billCount >= 2, true);
+	assertEquals(invoiceCount >= 4, true);
 });
 
 Deno.test('验证码模板：标题/正文不出现 6 位验证码，保留用途与隐藏提示', () => {
@@ -247,20 +270,131 @@ Deno.test('title 同样脱敏：通知/个人标题不含完整卡号或验证�
 	assertNotMatch(otpJson, /482913/);
 });
 
-Deno.test('账单模板：金额/订单/到期日置顶，卡号只留后四位', () => {
+Deno.test('账单模板：本期应还/最低还款/到期日/卡号后四位固定块', () => {
 	const rendered = renderEmail(moneyCard);
 	assertEquals(rendered.metadata.category, 'bill');
 	assertMatch(rendered.title, /^账单 · 招商银行 · ¥1,286\.40 · 2026-12-07/);
-	assertMatch(rendered.content, /金额：¥1,286\.40/);
+	assertMatch(rendered.content, /本期应还：¥1,286\.40/);
 	assertMatch(rendered.content, /订单号：CMB20261207001/);
-	assertMatch(rendered.content, /到期\/还款日：2026-12-25/);
+	assertMatch(rendered.content, /到期还款日：2026-12-25/);
 	assertMatch(rendered.content, /卡号：\*{4} \*{4} \*{4} 7890/);
 	assertNotMatch(rendered.content, /6225 8812 3456 7890/);
 
 	const en = renderEmail(invoice);
-	assertEquals(en.metadata.category, 'bill');
-	assertMatch(en.content, /INV-2026-001/);
+	assertEquals(en.metadata.category, 'invoice');
+	assertMatch(en.content, /发票号：INV-2026-001/);
 	assertMatch(en.content, /\$249\.00/);
+});
+
+Deno.test('脱敏账单样本：空表/重复问候/$0.00 占位全部清掉', () => {
+	const sample = REAL_SAMPLES.find((item) => item.name === '示例银行电子账单');
+	if (!sample) throw new Error('missing sample bill fixture');
+	const rendered = renderEmail(sample.parsed);
+	assertEquals(rendered.metadata.category, 'bill');
+	assertMatch(rendered.title, /^账单 · 示例银行 · ¥246\.80/);
+	assertMatch(rendered.content, /账单周期：2026-10/);
+	assertMatch(rendered.content, /本期应还：¥246\.80/);
+	assertMatch(rendered.content, /最低还款：¥12\.34/);
+	assertMatch(rendered.content, /到期还款日：2026-11-08/);
+	assertMatch(rendered.content, /卡号：\*{4} \*{4} \*{4} 1234/);
+	assertNotMatch(rendered.content, /\$0\.00/);
+	assertNotMatch(rendered.content, /\| -{3,}/);
+	assertNotMatch(rendered.content, /尊敬的/);
+	assertNotMatch(rendered.content, /感谢您使用示例银行信用卡/);
+	assertNotMatch(rendered.content, /6225|8812|3456/);
+});
+
+Deno.test('脱敏发票样本：发票号/开票方/金额/项目/附件固定块', () => {
+	for (
+		const name of ['示例铁路电子发票', '示例出行电子发票', '示例能源电子发票']
+	) {
+		const sample = REAL_SAMPLES.find((item) => item.name === name);
+		if (!sample) throw new Error(`missing ${name}`);
+		const rendered = renderEmail(sample.parsed);
+		assertEquals(rendered.metadata.category, 'invoice', `${name} 未进 invoice`);
+		assertMatch(rendered.content, /^> 电子发票 · /);
+		assertMatch(rendered.content, /开票方：/);
+		assertMatch(rendered.content, /金额：¥/);
+		assertMatch(rendered.content, /附件：/);
+		assertNotMatch(rendered.content, /\| -{3,}/);
+	}
+
+	const rail = REAL_SAMPLES.find((item) => item.name === '示例铁路电子发票');
+	if (!rail) throw new Error('missing rail fixture');
+	const renderedRail = renderEmail(rail.parsed);
+	assertMatch(
+		renderedRail.content,
+		/发票号：24000000000000000001/,
+	);
+	assertMatch(renderedRail.content, /开票方：示例铁路/);
+	assertMatch(renderedRail.content, /金额：¥88\.50/);
+	assertMatch(
+		renderedRail.content,
+		/项目：铁路旅客运输（G1234 示例站-样例站，2026-10-12）/,
+	);
+	assertMatch(renderedRail.content, /24000000000000000001\.pdf/);
+
+	const amap = REAL_SAMPLES.find((item) => item.name === '示例出行电子发票');
+	if (!amap) throw new Error('missing amap fixture');
+	const renderedAmap = renderEmail(amap.parsed);
+	assertMatch(renderedAmap.content, /金额：¥24\.80/);
+	assertMatch(renderedAmap.content, /示例出行/);
+	assertMatch(renderedAmap.content, /示例出行电子发票\.pdf/);
+
+	const sinopec = REAL_SAMPLES.find((item) => item.name === '示例能源电子发票');
+	if (!sinopec) throw new Error('missing sinopec fixture');
+	const renderedSinopec = renderEmail(sinopec.parsed);
+	assertMatch(renderedSinopec.content, /开票方：示例销售有限公司/);
+	assertMatch(renderedSinopec.content, /金额：¥268\.00/);
+	assertMatch(renderedSinopec.content, /发票号：24000000000000000002/);
+	assertMatch(renderedSinopec.content, /日期：2026-10-18/);
+});
+
+Deno.test('脱敏报销凭证：从 personal 拉回 invoice，不再套个人往来头', () => {
+	const sample = REAL_SAMPLES.find((item) =>
+		item.name === '示例旅行电子报销凭证'
+	);
+	if (!sample) throw new Error('missing travel fixture');
+	const rendered = renderEmail(sample.parsed);
+	assertEquals(rendered.metadata.category, 'invoice');
+	assertMatch(rendered.content, /^> 电子发票 · 示例旅行/);
+	assertNotMatch(rendered.content, /^> 往来/m);
+	assertMatch(rendered.content, /项目：差旅报销凭证/);
+});
+
+Deno.test('通知模板：字段块生效，长链接只留域名，去重复', () => {
+	const cloudflare = REAL_SAMPLES.find((item) =>
+		item.name === '示例云服务新 IP 提醒'
+	);
+	if (!cloudflare) throw new Error('missing cloud notice fixture');
+	const notice = renderEmail(cloudflare.parsed);
+	assertMatch(notice.title, /^通知 · 示例云服务 · /);
+	assertMatch(notice.content, /需要做什么：无需操作/);
+	assertMatch(notice.content, /截止\/时间：2026-10-03 04:51/);
+	assertMatch(notice.content, /IP 203\.0\.113\.42/);
+
+	const qiniu = REAL_SAMPLES.find((item) =>
+		item.name === '示例云存储资源包到期'
+	);
+	if (!qiniu) throw new Error('missing storage fixture');
+	const seven = renderEmail(qiniu.parsed);
+	assertMatch(seven.title, /^通知 · 示例云存储 · /);
+	assertNotMatch(seven.content, /example-token/);
+	assertMatch(seven.content, /email\.notify\.example-storage\.com/);
+});
+
+Deno.test('营销模板：主题只出现一次，问候与退订不进入摘要', () => {
+	const sample = REAL_SAMPLES.find((item) =>
+		item.name === '示例加速器黑五营销'
+	);
+	if (!sample) throw new Error('missing marketing fixture');
+	const rendered = renderEmail(sample.parsed);
+	assertEquals(rendered.metadata.category, 'marketing');
+	assertMatch(rendered.title, /^推广 · 示例加速器/);
+	assertNotMatch(rendered.content, /亲爱的/);
+	assertNotMatch(rendered.content, /退订/);
+	const occurrences = rendered.content.match(/Black Friday/g)?.length ?? 0;
+	assertEquals(occurrences <= 1, true);
 });
 
 Deno.test('通知/日程/Newsletter/营销模板结构', () => {
@@ -295,6 +429,30 @@ Deno.test('链接去跟踪参数，保留目标 URL', () => {
 	const rendered = renderEmail(item);
 	assertMatch(rendered.content, /https:\/\/news\.example\/a\?id=42/);
 	assertNotMatch(rendered.content, /utm_source|utm_medium/);
+});
+
+Deno.test('金额/日期格式统一：人民币/美元/负数/中文日期/英文日期', () => {
+	assertEquals(formatMoney('¥ 246.80'), '¥246.80');
+	assertEquals(formatMoney('￥88.50'), '¥88.50');
+	assertEquals(formatMoney('CNY 2,468.00'), '¥2,468.00');
+	assertEquals(formatMoney('-42.00'), '-¥42.00');
+	assertEquals(formatMoney('US$0.00'), 'US$0.00');
+	assertEquals(formatDate('2026年9月9日'), '2026-09-09');
+	assertEquals(formatDate('Oct 12, 2026'), '2026-10-12');
+});
+
+Deno.test('通用模板：空表格与重复长段落只保留一次', () => {
+	const item = parsed({
+		subject: '普通邮件',
+		from: { name: 'Friend', address: 'friend@example.com' },
+		content:
+			'|  |  |  |\n| --- | --- | --- |\n|  |  |  |\n\n这是一段超过三十个字符的重复正文，用来验证去重逻辑是否只保留第一次出现。\n\n这是一段超过三十个字符的重复正文，用来验证去重逻辑是否只保留第一次出现。\n\n结尾。',
+	});
+	const rendered = renderEmail(item);
+	assertNotMatch(rendered.content, /\| -{3,}/);
+	const occurrences =
+		rendered.content.match(/这是一段超过三十个字符/g)?.length ?? 0;
+	assertEquals(occurrences, 1);
 });
 
 Deno.test('redactSensitive：卡号/身份证/密码/验证码均不进入索引', () => {

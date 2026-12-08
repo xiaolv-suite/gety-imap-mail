@@ -4,8 +4,13 @@ export interface ManifestConfig {
 	provider: string;
 	username: string;
 	password: string;
-	server: string;
 	security: string;
+	server: string;
+	folders: string;
+	since_days: number;
+	max_messages: number;
+	verify_tls: boolean;
+	extract_attachments: boolean;
 	p2_provider: string;
 	p2_username: string;
 	p2_password: string;
@@ -14,8 +19,4 @@ export interface ManifestConfig {
 	p3_username: string;
 	p3_password: string;
 	p3_server: string;
-	folders: string;
-	since_days: number;
-	max_messages: number;
-	verify_tls: boolean;
 }

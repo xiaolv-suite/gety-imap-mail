@@ -4,16 +4,19 @@
 		"esbuild": "npm:esbuild@^0.24.2",
 		"@luca/esbuild-deno-loader": "jsr:@luca/esbuild-deno-loader@^0.11.1",
 		"postal-mime": "npm:postal-mime@^2.4.3",
-		"linkedom": "npm:linkedom@^0.18.11"
+		"linkedom": "npm:linkedom@^0.18.11",
+		"unpdf": "npm:unpdf@^2.2.3",
+		"fflate": "npm:fflate@^0.8.3",
+		"xlsx": "npm:xlsx@0.18.5"
 	},
 	"nodeModulesDir": "none",
 	"tasks": {
 		"build": "deno run -A scripts/build.ts",
 		"dev": "deno run -A scripts/build.ts --watch",
-		"check": "deno task generate && deno check src/index.ts src/mail/parse/index.ts src/mail/classify.ts src/mail/templates/index.ts scripts/build.ts scripts/setup.ts scripts/generate-manifest-config.ts scripts/package.ts scripts/sync-package.ts scripts/sync-sdk.ts dev/runner.ts vendor/gety-deno/host/runner.ts src/gen/manifest.d.ts",
+		"check": "deno task generate && deno check src/index.ts src/mail/parse/index.ts src/mail/attachments/index.ts src/mail/classify.ts src/mail/templates/index.ts scripts/build.ts scripts/setup.ts scripts/generate-manifest-config.ts scripts/package.ts scripts/sync-package.ts scripts/sync-sdk.ts dev/runner.ts vendor/gety-deno/host/runner.ts src/gen/manifest.d.ts",
 		"generate": "deno run -A scripts/generate-manifest-config.ts",
 		"setup": "deno run -A scripts/setup.ts",
-		"package": "deno run -R -W scripts/package.ts",
+		"package": "deno run -R -W scripts/package.ts --include THIRD_PARTY_NOTICES.md",
 		"sync": "deno run -R -W scripts/sync-package.ts",
 		"sync:check": "deno run -R scripts/sync-package.ts --check",
 		"sync-sdk": "deno run -R -W --allow-run scripts/sync-sdk.ts",

@@ -4,7 +4,16 @@ import {
 	type Classification,
 	classifyEmail,
 } from '../classify.ts';
-import { hideOtpDigits, redactSensitive } from './redact.ts';
+import {
+	clamp,
+	cleanMarkdown,
+	firstParagraphs,
+	formatDate,
+	formatMoney,
+	moneyValue,
+	pickDateLike,
+} from './clean.ts';
+import { hideOtpDigits, redactSensitive, redactUrlSecrets } from './redact.ts';
 
 export type EmailCategory = Category;
 
@@ -24,30 +33,42 @@ function dateOf(parsed: ParsedEmail): string {
 	return DATE_ONLY.test(value) ? value.slice(0, 10) : '未知日期';
 }
 
-function sourceOf(parsed: ParsedEmail): string {
-	const from = parsed.metadata.from;
-	return (
-		(from?.name || from?.address || '未知发件人').trim().slice(0, 60) ||
-		'未知发件人'
-	);
-}
-
 function domainOf(parsed: ParsedEmail): string {
 	const address = parsed.metadata.from?.address ?? '';
-	const domain = address.split('@')[1] ?? '';
-	return domain.replace(/^mail\./i, '');
+	return (address.split('@')[1] ?? '').replace(/^mail\./i, '');
 }
 
-function clamp(text: string, max: number): string {
-	const value = String(text ?? '').replace(/\s+/g, ' ').trim();
-	return value.length > max ? `${value.slice(0, max).trimEnd()}…` : value;
+const DOMAIN_NAMES: Array<[RegExp, string]> = [
+	[/rails\.com\.cn|12306/i, '中国铁路 12306'],
+	[/amap\.com|ridesharing/i, '高德打车'],
+	[/feizhu\.com/i, '飞猪旅行'],
+	[/sinopec\.com/i, '中国石化'],
+	[/cloudflare\.com/i, 'Cloudflare'],
+	[/qiniu\.com/i, '七牛云'],
+];
+
+function domainDisplay(parsed: ParsedEmail): string {
+	const domain = domainOf(parsed);
+	for (const [pattern, name] of DOMAIN_NAMES) {
+		if (pattern.test(domain)) return name;
+	}
+	return domain;
 }
 
-function summary(text: string, max: number): string {
-	const redacted = redactSensitive(text).text.trim();
-	if (!redacted) return '';
-	const clipped = redacted.slice(0, max).trimEnd();
-	return clipped + (redacted.length > max ? '…' : '');
+function sourceOf(parsed: ParsedEmail): string {
+	const from = parsed.metadata.from;
+	const name = (from?.name ?? '').trim();
+	if (name && !name.includes('@')) {
+		if (/^12306$/i.test(name)) return '中国铁路 12306';
+		if (/高德/.test(name)) return '高德打车';
+		if (/飞猪/.test(name)) return '飞猪旅行';
+		if (/石化/.test(name)) return '中国石化';
+		return name.slice(0, 60);
+	}
+	return (domainDisplay(parsed) || from?.address || '未知发件人').trim().slice(
+		0,
+		60,
+	);
 }
 
 function field(label: string, value: string | undefined): string | null {
@@ -65,13 +86,41 @@ function compose(
 	return lines.join('\n').trim();
 }
 
-function pickAmount(text: string): string | undefined {
-	const match = text.match(
-		/(?:[¥￥$€£]\s?[\d,]+(?:\.\d{1,2})?|(?:金额|total|amount|应付|实付)[:：]?\s*[¥￥$€£]?\s?[\d,]+(?:\.\d{1,2})?)/i,
+function moneyMatch(flags = 'i'): RegExp {
+	return new RegExp(
+		`(?:US\\$|HK\\$|[$¥￥€£])\\s?-?\\d[\\d,]*(?:\\.\\d{1,2})?|-?\\d[\\d,]*(?:\\.\\d{1,2})?\\s*(?:元|CNY|RMB)?`,
+		flags,
 	);
-	return match?.[0]
-		.replace(/^(?:金额|total|amount|应付|实付)[:：]?\s*/i, '')
-		.trim();
+}
+
+function pickLabeledMoney(
+	text: string,
+	labels: string,
+): string | undefined {
+	const pattern = new RegExp(
+		`(?:${labels})[^0-9\\n]{0,28}?(${moneyMatch().source})`,
+		'i',
+	);
+	const match = text.match(pattern);
+	if (!match) return undefined;
+	const value = match[1].trim();
+	const hasMarker = /^(?:US\$|HK\$|[$¥￥€£])/.test(value) ||
+		/(?:元|CNY|RMB)\s*$/i.test(value);
+	const hasDecimal = /\.\d{1,2}\s*(?:元|CNY|RMB)?$/i.test(value);
+	if (!hasMarker && !hasDecimal) return undefined;
+	const digits = value.replace(/[^\d]/g, '');
+	if (!hasMarker && digits.length > 7) return undefined;
+	return formatMoney(value);
+}
+
+function pickAnyMoney(text: string): string | undefined {
+	const values = [...text.matchAll(moneyMatch('gi'))]
+		.map((match) => formatMoney(match[0]))
+		.filter((value) => value && /^[¥$€£]|^(?:US\$|HK\$)|^-?¥/.test(value));
+	if (values.length === 0) return undefined;
+	const nonZero = values.filter((value) => moneyValue(value) !== 0);
+	return nonZero.find((value) => value.startsWith('¥')) ??
+		nonZero[0] ?? values[0];
 }
 
 function pickOrder(text: string): string | undefined {
@@ -81,75 +130,270 @@ function pickOrder(text: string): string | undefined {
 	return match?.[1];
 }
 
-function pickDue(text: string): string | undefined {
-	const match = text.match(
-		/(?:到期|还款日|截止|due(?:\s*date)?)[:：\s]*(\d{4}[-/年]\d{1,2}[-/月]\d{1,2})/i,
-	);
-	return match?.[1]?.replace(/年|月/g, '-').replace(/日/g, '');
-}
-
 function pickCardLast4(text: string): string | undefined {
 	const match = text.match(
-		/(?:\*{4}[ -]?){3}\s?(\d{4})|(?:尾号|ending(?:\s*in)?|last\s*4)[^0-9]{0,8}(\d{4})/i,
+		/(?:\*{4}[ -]?){3}\s?(\d{4})|(?:尾号|ending(?:\s*in)?|last\s*4|后四位)[^0-9]{0,8}(\d{4})|卡号[^\d]{0,8}(\d{4})(?!\d)/i,
 	);
-	return match?.[1] ?? match?.[2];
+	return match?.[1] ?? match?.[2] ?? match?.[3];
 }
 
-function pickDateLike(text: string): string | undefined {
+function dateTimeOf(raw: string): string {
+	const time = raw.match(/\d{1,2}[:：]\d{2}/)?.[0].replace('：', ':');
+	const date = formatDate(raw);
+	return time ? `${date} ${time}` : date;
+}
+
+function pickDueDate(text: string): string | undefined {
 	const match = text.match(
-		/(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}(?:\s*\d{1,2}[:：]\d{2})?)/,
+		/(?:到期还款日|到期日|还款日|due\s*date|payment\s*due|due)[:：\s]*([^\n|]{4,48})/i,
 	);
-	return match?.[1];
+	if (!match) return undefined;
+	const date = pickDateLike(match[1]);
+	return date ? formatDate(date) : undefined;
 }
 
-function linkList(text: string, max = 5): string[] {
-	const urls = [...text.matchAll(/https?:\/\/[^\s)<>\]]+/gi)].map((m) =>
-		m[0].replace(/[.,;，。；]+$/, '')
-	);
-	const cleaned: string[] = [];
-	for (const raw of urls) {
-		try {
-			const url = new URL(raw);
-			for (const key of [...url.searchParams.keys()]) {
-				if (/^(utm_|fbclid|gclid|mc_eid|ref|source)/i.test(key)) {
-					url.searchParams.delete(key);
-				}
-			}
-			const value = url.toString();
-			if (
-				!cleaned.includes(value) && !/\.(png|jpe?g|gif|webp)(\?|$)/i.test(value)
-			) {
-				cleaned.push(value);
-			}
-		} catch {
-			// 保留无法解析的原始链接没有意义，跳过。
-		}
-		if (cleaned.length >= max) break;
+function pickBillPeriod(
+	text: string,
+	fallbackDate: string,
+): string | undefined {
+	const yearMonth = text.match(/(20\d{2})\s*年\s*(\d{1,2})\s*月/);
+	if (yearMonth) {
+		return `${yearMonth[1]}-${yearMonth[2].padStart(2, '0')}`;
 	}
-	return cleaned;
+	const monthOnly = text.match(
+		/(\d{1,2})\s*月[^\d\n]{0,8}?(?:对账单|账单|消费)/,
+	);
+	if (monthOnly) {
+		return `${fallbackDate.slice(0, 4)}-${monthOnly[1].padStart(2, '0')}`;
+	}
+	const period = text.match(
+		/(?:statement\s*period|billing\s*period)[:：]?\s*([A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4})/i,
+	);
+	if (period) {
+		const date = formatDate(period[1]);
+		if (/^\d{4}-\d{2}/.test(date)) return date.slice(0, 7);
+	}
+	return undefined;
+}
+
+function pickInvoiceNo(text: string): string | undefined {
+	const patterns = [
+		/(?:发票号码|发票号|发票代码)\s*[:：#]?\s*([A-Z0-9][A-Z0-9-]{7,24})/i,
+		/(?:发票号码|发票号|发票代码)[^\d]{0,80}(\d{13,24})/,
+		/(?:invoice\s*(?:#|no\.?|number))\s*[:：#]?\s*([A-Z0-9][A-Z0-9-]{3,24})/i,
+	];
+	for (const pattern of patterns) {
+		const match = text.match(pattern);
+		if (match?.[1]) return match[1];
+	}
+	return undefined;
+}
+
+function pickInvoiceIssuer(text: string, parsed: ParsedEmail): string {
+	const match = text.match(
+		/(?:开票方|销方名称|销售方名称|销售方|开票单位|seller)[:：]\s*([^\n|]{2,40})/i,
+	);
+	if (match?.[1]?.trim()) return clamp(match[1], 40);
+	return sourceOf(parsed);
+}
+
+function pickInvoiceAmount(
+	text: string,
+	parsed: ParsedEmail,
+): string | undefined {
+	for (
+		const labels of [
+			'合计金额|价税合计|开票金额',
+			'票价',
+			'金额|amount|total',
+		]
+	) {
+		const value = pickLabeledMoney(text, labels);
+		if (value && moneyValue(value) !== 0) return value;
+	}
+	for (const item of parsed.metadata.attachments) {
+		const match = item.filename.match(/(\d+(?:\.\d{1,2}))\s*元/);
+		if (match) return formatMoney(`${match[1]}元`);
+	}
+	const any = pickAnyMoney(text);
+	return any && moneyValue(any) !== 0 ? any : undefined;
+}
+
+function pickInvoiceDate(text: string): string | undefined {
+	const labeled = text.match(
+		/(?:开票日期|发票日期|issue\s*date|date\s*of\s*issue)[:：\s]*([^\n|]{4,48})/i,
+	);
+	if (labeled) {
+		const date = pickDateLike(labeled[1]);
+		if (date) return formatDate(date);
+	}
+	const ride = text.match(
+		/乘车日期[\s\S]{0,120}?(\d{4}年\d{1,2}月\d{1,2}日)/,
+	);
+	if (ride) return formatDate(ride[1]);
+	return undefined;
+}
+
+function pickInvoiceItem(
+	text: string,
+	parsed: ParsedEmail,
+): string | undefined {
+	const direct = text.match(
+		/(?:发票项目|项目名称|项目|品名|服务名称)[:：]\s*([^\n|]{2,80})/,
+	);
+	if (direct?.[1] && !/^(?:开票|金额|发票号)/.test(direct[1].trim())) {
+		return clamp(direct[1], 80);
+	}
+
+	const train = text.match(
+		/\b([GDCZTK]\d{1,4})\s+([\u4e00-\u9fa5]{2,12}\s*[-—→]\s*[\u4e00-\u9fa5]{2,12})/i,
+	);
+	if (train) {
+		const ride = text.match(
+			/乘车日期[\s\S]{0,120}?(\d{4}年\d{1,2}月\d{1,2}日)/,
+		);
+		return `铁路旅客运输（${train[1]} ${train[2]}${
+			ride ? `，${formatDate(ride[1])}` : ''
+		}）`;
+	}
+
+	const attachment =
+		parsed.metadata.attachments.find((item) =>
+			/发票|行程单|报销凭证|invoice|receipt/i.test(item.filename)
+		)?.filename ?? '';
+	const provider = attachment.match(/【([^】]+)】/)?.[1];
+	if (provider) {
+		const parts = provider.split('-').map((part) => part.trim()).filter(
+			Boolean,
+		);
+		const trips = provider.match(/(\d+)\s*个行程/)?.[1];
+		const who = parts[0] || sourceOf(parsed);
+		return `${sourceOf(parsed)}（${who}${trips ? `，${trips}个行程` : ''}）`;
+	}
+	if (/飞猪|报销/.test(`${parsed.metadata.subject}\n${attachment}`)) {
+		return '差旅报销凭证';
+	}
+	if (/中国石化|sinopec/i.test(`${parsed.metadata.subject} ${attachment}`)) {
+		return '数字化电子发票';
+	}
+	return undefined;
+}
+
+function attachmentSummary(parsed: ParsedEmail, max = 3): string | undefined {
+	const names = parsed.metadata.attachments.slice(0, max).map((item) => {
+		const size = item.size > 0 ? `（${Math.ceil(item.size / 1024)}KB）` : '';
+		return `${clamp(item.filename, 60)}${size}`;
+	});
+	return names.length > 0 ? names.join('、') : undefined;
+}
+
+function headerLabels(parsed: ParsedEmail): string {
+	return parsed.metadata.subject;
+}
+
+function billNarrative(
+	amount: string | undefined,
+	minimum: string | undefined,
+	due: string | undefined,
+): string {
+	const parts: string[] = [];
+	if (amount) parts.push(`本期应还 ${amount}`);
+	if (minimum) parts.push(`最低还款 ${minimum}`);
+	if (due) parts.push(`到期还款日 ${due}`);
+	if (parts.length === 0) return '';
+	let text = `${parts.join('；')}。`;
+	if (minimum) {
+		text += '请至少还足最低还款额，以免影响信用记录。';
+	} else if (amount) {
+		text += '请在到期还款日前完成还款。';
+	}
+	return text;
 }
 
 function renderBill(parsed: ParsedEmail): { title: string; content: string } {
-	const text = `${parsed.metadata.subject}\n${parsed.content}`;
+	const raw = `${headerLabels(parsed)}\n${parsed.content}`;
+	const text = redactSensitive(raw).text;
 	const merchant = sourceOf(parsed);
-	const amount = pickAmount(text);
+	const amount = pickLabeledMoney(
+		text,
+		'本期应还(?:金额)?|应还金额|本期账单金额|total\\s*due|amount\\s*due|current\\s*balance|new\\s*balance',
+	) ?? pickAnyMoney(text);
+	const due = pickDueDate(text);
+	const minimum = pickLabeledMoney(
+		text,
+		'最低还款(?:额)?|本期最低应还(?:金额)?|minimum\\s*payment|min\\s*payment',
+	);
+	const period = pickBillPeriod(text, dateOf(parsed));
 	const order = pickOrder(text);
-	const due = pickDue(text);
 	const card = pickCardLast4(text);
-	const title = ['账单', merchant, amount, dateOf(parsed)]
+	const displayAmount = amount && moneyValue(amount) !== 0 ? amount : undefined;
+	const fields = [
+		field('商户/来源', merchant),
+		field('账单周期', period),
+		field('本期应还', displayAmount),
+		field('最低还款', minimum),
+		field('到期还款日', due),
+		field('订单号', order),
+		field('卡号', card ? `**** **** **** ${card}` : undefined),
+	];
+	const filled = fields.filter(Boolean).length;
+	const details = filled >= 2
+		? billNarrative(displayAmount, minimum, due)
+		: cleanMarkdown(text, {
+			maxChars: 600,
+			tables: 'flatten',
+			dropGreetings: true,
+			dropUnsubscribe: true,
+			linkMode: 'domain',
+			subjectEcho: merchant,
+		});
+	const title = ['账单', merchant, displayAmount, dateOf(parsed)]
 		.filter(Boolean)
 		.join(' · ')
 		.slice(0, 120);
-	const fields = [
-		field('商户/来源', merchant),
-		field('金额', amount),
-		field('订单号', order),
-		field('到期/还款日', due),
-		field('卡号', card ? `**** **** **** ${card}` : undefined),
-	];
 	return {
 		title,
-		content: compose('账单/收据', merchant, fields, summary(text, 500)),
+		content: compose('账单', merchant, fields, details),
+	};
+}
+
+function renderInvoice(
+	parsed: ParsedEmail,
+): { title: string; content: string } {
+	const raw = `${headerLabels(parsed)}\n${parsed.content}`;
+	const text = redactSensitive(raw).text;
+	const issuer = pickInvoiceIssuer(text, parsed);
+	const invoiceNo = pickInvoiceNo(text);
+	const amount = pickInvoiceAmount(text, parsed);
+	const date = pickInvoiceDate(text);
+	const item = pickInvoiceItem(text, parsed);
+	const attachments = attachmentSummary(parsed);
+	const fields = [
+		field('发票号', invoiceNo),
+		field('开票方', issuer),
+		field('金额', amount),
+		field('项目', item),
+		field('日期', date),
+		field('附件', attachments),
+	];
+	const filled = fields.filter(Boolean).length;
+	const details = filled >= 2
+		? '电子发票已开具，可在原邮件中查看或下载附件。'
+		: cleanMarkdown(text, {
+			maxChars: 500,
+			tables: 'drop',
+			dropGreetings: true,
+			dropUnsubscribe: true,
+			linkMode: 'domain',
+			subjectEcho: parsed.metadata.subject,
+		});
+	const title = ['发票', issuer, amount, date ?? dateOf(parsed)]
+		.filter(Boolean)
+		.join(' · ')
+		.slice(0, 120);
+	return {
+		title,
+		content: compose('电子发票', issuer, fields, details),
 	};
 }
 
@@ -173,16 +417,15 @@ function renderOtp(parsed: ParsedEmail): { title: string; content: string } {
 	];
 	return {
 		title: `验证码 · ${source} · ${dateOf(parsed)}`.slice(0, 120),
-		content: compose('验证码邮件', source, fields, summary(text, 300)),
+		content: compose('验证码邮件', source, fields, clamp(text, 300)),
 	};
 }
 
 function renderNotification(
 	parsed: ParsedEmail,
 ): { title: string; content: string } {
-	const text = redactSensitive(
-		`${parsed.metadata.subject}\n${parsed.content}`,
-	).text;
+	const raw = `${headerLabels(parsed)}\n${parsed.content}`;
+	const text = redactSensitive(raw).text;
 	const source = sourceOf(parsed);
 	const action = clamp(
 		redactSensitive(parsed.metadata.subject).text || '通知',
@@ -192,45 +435,74 @@ function renderNotification(
 	const tracking = text.match(
 		/(?:单号|tracking(?:\s*(?:#|no\.?))?)[:：\s]*([A-Z0-9-]{4,})/i,
 	)?.[1];
+	const ip = text.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/)?.[0];
+	const needs = /无需|不需要|no action|no further action/i.test(text)
+		? '无需操作'
+		: /请|please|需要|完成|处理|验证|确认|更新|支付/i.test(text)
+		? '按邮件提示处理'
+		: undefined;
 	const fields = [
+		field('来源', source),
 		field('事项', action),
-		field(
-			'需要做什么',
-			/无需|不需要|no action/i.test(text) ? '无需操作' : undefined,
-		),
-		field('截止/时间', deadline),
-		field('单号/对象', tracking),
+		field('需要做什么', needs),
+		field('截止/时间', deadline ? dateTimeOf(deadline) : undefined),
+		field('单号/对象', tracking ?? (ip ? `IP ${ip}` : undefined)),
 	];
+	const summary = cleanMarkdown(text, {
+		maxChars: 400,
+		tables: 'flatten',
+		dropGreetings: true,
+		dropUnsubscribe: true,
+		linkMode: 'domain',
+		subjectEcho: action,
+	});
 	return {
 		title: `通知 · ${source} · ${action} · ${dateOf(parsed)}`.slice(0, 120),
-		content: compose('通知', source, fields, summary(text, 500)),
+		content: compose('通知', source, fields, summary),
 	};
 }
 
-function digestText(text: string): string {
-	return text
-		.split('\n')
-		.filter((line) =>
-			!/退订|取消订阅|unsubscribe|manage preferences/i.test(line) &&
-			!/https?:\/\//i.test(line)
-		)
-		.join('\n');
+function linkList(text: string, max = 3): string[] {
+	const urls = [...text.matchAll(/https?:\/\/[^\s)<>\]]+/gi)].map((match) =>
+		match[0].replace(/[.,;，。；]+$/, '')
+	);
+	const cleaned: string[] = [];
+	for (const raw of urls) {
+		try {
+			const url = new URL(redactUrlSecrets(raw).text);
+			for (const key of [...url.searchParams.keys()]) {
+				if (/^(utm_|fbclid|gclid|mc_eid|ref|source)/i.test(key)) {
+					url.searchParams.delete(key);
+				}
+			}
+			const value = url.toString();
+			if (
+				!cleaned.includes(value) && !/\.(png|jpe?g|gif|webp)(\?|$)/i.test(value)
+			) {
+				cleaned.push(value);
+			}
+		} catch {
+			// 无法解析的链接不进入正文。
+		}
+		if (cleaned.length >= max) break;
+	}
+	return cleaned;
 }
 
 function renderNewsletter(
 	parsed: ParsedEmail,
 ): { title: string; content: string } {
-	const text = redactSensitive(
-		`${parsed.metadata.subject}\n${parsed.content}`,
-	).text;
+	const raw = `${headerLabels(parsed)}\n${parsed.content}`;
+	const text = redactSensitive(raw).text;
 	const source = sourceOf(parsed);
 	const safeSubject = redactSensitive(parsed.metadata.subject).text;
 	const issue = text.match(/issue\s*#?\s*(\d+)/i)?.[1];
-	const links = linkList(text, 5);
+	const links = linkList(text, 3);
 	const fields = [
-		field('本期', issue ? `Issue #${issue}` : safeSubject),
+		field('本期', issue ? `Issue #${issue}` : undefined),
 		field('主题', clamp(safeSubject, 80)),
 	];
+	const summary = firstParagraphs(text, 2, 200);
 	const linkLines = links.length
 		? ['## 链接', ...links.map((url) => `- ${url}`)]
 		: [];
@@ -238,7 +510,7 @@ function renderNewsletter(
 		title: `订阅 · ${clamp(safeSubject || source, 70)} · ${dateOf(parsed)}`
 			.slice(0, 120),
 		content: [
-			compose('Newsletter', source, fields, summary(digestText(text), 500)),
+			compose('Newsletter', source, fields, summary),
 			...linkLines,
 		]
 			.filter(Boolean)
@@ -249,31 +521,34 @@ function renderNewsletter(
 function renderMarketing(
 	parsed: ParsedEmail,
 ): { title: string; content: string } {
-	const text = redactSensitive(
-		`${parsed.metadata.subject}\n${parsed.content}`,
-	).text;
-	const brand = sourceOf(parsed) || domainOf(parsed);
+	const raw = `${headerLabels(parsed)}\n${parsed.content}`;
+	const text = redactSensitive(raw).text;
+	const brand = sourceOf(parsed) || domainDisplay(parsed);
 	const links = linkList(text, 1);
+	const safeSubject = redactSensitive(parsed.metadata.subject).text;
 	const fields = [
-		field(
-			'优惠/主题',
-			clamp(redactSensitive(parsed.metadata.subject).text, 80),
-		),
+		field('优惠/主题', clamp(safeSubject, 80)),
 		field('有效期', pickDateLike(text)),
 		field('主链接', links[0]),
 	];
+	const summary = cleanMarkdown(text, {
+		maxChars: 300,
+		tables: 'flatten',
+		dropGreetings: true,
+		dropUnsubscribe: true,
+		subjectEcho: safeSubject,
+	});
 	return {
 		title: `推广 · ${brand} · ${dateOf(parsed)}`.slice(0, 120),
-		content: compose('营销邮件', brand, fields, summary(text, 200)),
+		content: compose('营销邮件', brand, fields, summary),
 	};
 }
 
 function renderCalendar(
 	parsed: ParsedEmail,
 ): { title: string; content: string } {
-	const text = redactSensitive(
-		`${parsed.metadata.subject}\n${parsed.content}`,
-	).text;
+	const raw = `${headerLabels(parsed)}\n${parsed.content}`;
+	const text = redactSensitive(raw).text;
 	const source = sourceOf(parsed);
 	const start = text.match(
 		/(\d{4}[-/]\d{1,2}[-/]\d{1,2})(?:\s*(\d{1,2}[:：]\d{2}))?/,
@@ -291,14 +566,21 @@ function renderCalendar(
 		field('组织者', organizer),
 		field(
 			'附件',
-			parsed.metadata.attachments.map((a) => a.filename).join('、'),
+			parsed.metadata.attachments.map((item) => item.filename).join('、'),
 		),
 	];
+	const summary = cleanMarkdown(text, {
+		maxChars: 400,
+		tables: 'flatten',
+		dropGreetings: true,
+		dropUnsubscribe: true,
+		subjectEcho: parsed.metadata.subject,
+	});
 	return {
 		title: `日程 · ${
 			clamp(redactSensitive(parsed.metadata.subject).text || source, 60)
 		} · ${start?.[1] ?? dateOf(parsed)}`.slice(0, 120),
-		content: compose('日程邀请', source, fields, summary(text, 400)),
+		content: compose('日程邀请', source, fields, summary),
 	};
 }
 
@@ -306,7 +588,11 @@ function renderPersonal(
 	parsed: ParsedEmail,
 ): { title: string; content: string } {
 	const source = sourceOf(parsed);
-	const text = redactSensitive(parsed.content).text;
+	const text = cleanMarkdown(redactSensitive(parsed.content).text, {
+		maxChars: 800,
+		tables: 'flatten',
+		dropUnsubscribe: true,
+	});
 	const fields = [
 		field('发件人', source),
 		field(
@@ -318,7 +604,9 @@ function renderPersonal(
 	];
 	return {
 		title: parsed.title.slice(0, 120),
-		content: compose('往来', source, fields, summary(text, 800)),
+		content: [...fields.filter(Boolean), '', '## 摘要', text]
+			.join('\n')
+			.trim(),
 	};
 }
 
@@ -326,7 +614,13 @@ function renderGeneric(
 	parsed: ParsedEmail,
 ): { title: string; content: string } {
 	const source = sourceOf(parsed);
-	const text = redactSensitive(parsed.content).text;
+	const text = cleanMarkdown(redactSensitive(parsed.content).text, {
+		maxChars: 600,
+		tables: 'flatten',
+		dropGreetings: true,
+		dropUnsubscribe: true,
+		linkMode: 'domain',
+	});
 	const fields = [
 		field('发件人', source),
 		field(
@@ -336,13 +630,13 @@ function renderGeneric(
 		field(
 			'附件',
 			parsed.metadata.attachments.length
-				? parsed.metadata.attachments.map((a) => a.filename).join('、')
+				? parsed.metadata.attachments.map((item) => item.filename).join('、')
 				: undefined,
 		),
 	];
 	return {
 		title: parsed.title.slice(0, 120),
-		content: compose('邮件', source, fields, summary(text, 600)),
+		content: compose('邮件', source, fields, text),
 	};
 }
 
@@ -351,6 +645,7 @@ const RENDERERS: Record<
 	(parsed: ParsedEmail) => { title: string; content: string }
 > = {
 	bill: renderBill,
+	invoice: renderInvoice,
 	otp: renderOtp,
 	notification: renderNotification,
 	newsletter: renderNewsletter,
@@ -393,9 +688,11 @@ export function sanitizeEmailTitle(
 export function renderEmail(parsed: ParsedEmail): RenderedEmail {
 	const classification = classifyEmail(parsed);
 	const rendered = renderTemplate(classification.category, parsed);
+	const lowHint = categoryHintFor(classification);
 	return {
 		...rendered,
 		title: sanitizeEmailTitle(rendered.title, classification.category),
+		content: lowHint ? `${lowHint}\n\n${rendered.content}` : rendered.content,
 		metadata: {
 			...parsed.metadata,
 			subject: sanitizeEmailSubject(
@@ -404,6 +701,46 @@ export function renderEmail(parsed: ParsedEmail): RenderedEmail {
 			),
 			category: classification.category,
 			category_confidence: classification.confidence,
+			...(classification.confidence === 'low'
+				? {
+					category_score: classification.score,
+					category_candidates: classification.candidates
+						.slice(0, 3)
+						.map((item) => `${item.category}:${item.score}`)
+						.join(','),
+				}
+				: {}),
 		},
 	};
+}
+
+const CATEGORY_NAMES: Record<string, string> = {
+	bill: '账单',
+	invoice: '发票',
+	otp: '验证码',
+	notification: '通知',
+	newsletter: '订阅',
+	personal: '个人',
+	calendar: '日程',
+	marketing: '营销',
+	other: '其他',
+};
+
+/** 只有低置信且最终归类为 other 时才在正文提示候选。 */
+export function categoryHintFor(classification: Classification): string {
+	return classification.confidence === 'low' &&
+			classification.category === 'other'
+		? renderCategoryHint(classification)
+		: '';
+}
+
+function renderCategoryHint(classification: Classification): string {
+	const candidates = classification.candidates
+		.filter((item) => item.score > 0)
+		.slice(0, 3)
+		.map((item) =>
+			`${CATEGORY_NAMES[item.category] ?? item.category} ${item.score}`
+		)
+		.join(' / ');
+	return candidates ? `> 分类：其他（可能是：${candidates}）` : '> 分类：其他';
 }

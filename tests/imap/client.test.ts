@@ -251,6 +251,18 @@ Deno.test('client: rejects CRLF/NUL command injection', async () => {
 	}
 });
 
+Deno.test('client: LOGIN errors never expose credentials', () => {
+	const error = new ImapError('LOGIN "user@example.com" "secret-pass" failed', {
+		command: 'LOGIN "user@example.com" "secret-pass"',
+	});
+	const payload = JSON.stringify(error);
+	for (const value of [error.message, error.command ?? '', payload]) {
+		assert(!value.includes('secret-pass'));
+		assert(!value.includes('user@example.com'));
+	}
+	assert(payload.includes('***'));
+});
+
 Deno.test('client: command timeout closes the connection', async () => {
 	const server = await startFakeImap({
 		username: 'demo@example.com',

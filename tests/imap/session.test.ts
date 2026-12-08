@@ -123,6 +123,32 @@ Deno.test('session: EXAMINE failure never falls back to SELECT', async () => {
 	}
 });
 
+Deno.test('session: ID reports the connector version', async () => {
+	const server = await startFakeImap({
+		username: 'demo@example.com',
+		password: 'token',
+	});
+	try {
+		const session = await ImapSession.open({
+			server: `127.0.0.1:${server.port}`,
+			security: 'plain',
+			verifyTls: false,
+			username: 'demo@example.com',
+			password: 'token',
+			appVersion: '0.3.0',
+		});
+		assert(
+			server.commands.some((line) =>
+				/\sID\s.*"version"\s"0\.3\.0"/i.test(line)
+			),
+			'IMAP ID must carry version 0.3.0',
+		);
+		await session.close();
+	} finally {
+		await server.close();
+	}
+});
+
 Deno.test('session: provider profiles', () => {
 	assertEquals(profileFor('imap.163.com').requireId, true);
 	assertEquals(profileFor('imap.126.com').requireId, true);
