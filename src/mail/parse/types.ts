@@ -22,6 +22,10 @@ export interface ParseContext {
 	quotedFallbackChars?: number;
 	maxRawBytes?: number;
 	maxContentChars?: number;
+	/** 保留图片的 alt 占位（默认 false，直接删除图片）。 */
+	keepImageAlt?: boolean;
+	/** 最多保留多少个图片占位，默认 10。 */
+	maxImageCount?: number;
 }
 
 export interface EmailMetadata {

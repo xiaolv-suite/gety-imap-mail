@@ -570,6 +570,8 @@ export default class ImapMailConnector
 					uid: meta.uid,
 					uidValidity,
 					accountId: account.accountId,
+					keepImageAlt: true,
+					maxImageCount: 10,
 				});
 				const rendered = renderEmail(parsed);
 				const attachments = parsed.metadata.attachments ?? [];
@@ -602,13 +604,27 @@ export default class ImapMailConnector
 					...(item.text ? { text: sanitize(item.text) } : {}),
 				}));
 				const safeContent = category === 'otp'
-					? hideOtpPreservingDates(rendered.content)
+					? hideOtpPreservingDates(
+						redactSensitive(maskCardLikeNumbers(rendered.content)).text,
+					)
 					: redactSensitive(maskCardLikeNumbers(rendered.content)).text;
-				const content = attachments.length > 0
-					? `${safeContent}\n\n${
-						formatAttachmentSection(safeAttachments, safeExtracted)
-					}`
-					: safeContent;
+				const mailboxLine = attachments.length > 0
+					? mailboxLink(account.host, parsed.metadata, rendered.metadata)
+					: '';
+				const content = [
+					safeContent,
+					mailboxLine,
+					attachments.length > 0
+						? formatAttachmentSection(safeAttachments, safeExtracted)
+						: '',
+				].filter(Boolean).join('\n\n');
+				const redactions = collectRedactions(
+					category,
+					parsed.metadata.subject,
+					parsed.content,
+					attachments,
+					extracted,
+				);
 				return {
 					id,
 					title: rendered.title,
@@ -626,6 +642,9 @@ export default class ImapMailConnector
 									.map((item) => item.filename)
 									.filter(Boolean),
 							}
+							: {}),
+						...(redactions.length > 0
+							? { redactions: redactions.join(',') }
 							: {}),
 					}),
 				};
@@ -785,6 +804,65 @@ function attachmentBytes(
 	}
 	if (content instanceof Uint8Array) return content;
 	return new Uint8Array(content);
+}
+
+function escapeMarkdownText(value: string): string {
+	return String(value ?? '')
+		.replace(/[\r\n\t]+/g, ' ')
+		.replace(/[\\`[\]()<>]/g, (char) => `\\${char}`)
+		.trim();
+}
+
+function mailboxLink(
+	host: string,
+	parsedMetadata: { message_id?: string; subject: string },
+	renderedMetadata: { subject?: string },
+): string {
+	const name = host.toLowerCase();
+	const subject = escapeMarkdownText(
+		(renderedMetadata.subject ?? parsedMetadata.subject ?? '').slice(0, 60),
+	);
+	const label = subject ? `（可搜主题：${subject}）` : '';
+	if (name === 'imap.gmail.com' || name === 'imap.googlemail.com') {
+		const messageId = parsedMetadata.message_id;
+		if (!messageId) return '';
+		const query = encodeURIComponent(`rfc822msgid:${messageId}`);
+		return `- 原邮箱查看：[在原邮箱打开这封](https://mail.google.com/mail/u/0/#search/${query})`;
+	}
+	const map: Record<string, [string, string]> = {
+		'imap.qq.com': ['https://mail.qq.com/', 'QQ 邮箱'],
+		'imap.foxmail.com': ['https://mail.qq.com/', 'QQ 邮箱'],
+		'imap.163.com': ['https://mail.163.com/', '163 邮箱'],
+		'imap.126.com': ['https://mail.126.com/', '126 邮箱'],
+		'imap.mail.me.com': ['https://www.icloud.com/mail', 'iCloud 邮箱'],
+		'imap.fastmail.com': ['https://app.fastmail.com/mail', 'Fastmail'],
+	};
+	const entry = map[name];
+	if (!entry) return '';
+	return `- 原邮箱查看：[打开 ${entry[1]}](${entry[0]})${label}`;
+}
+
+function collectRedactions(
+	category: string,
+	subject: string,
+	content: string,
+	attachments: readonly AttachmentMetaLike[],
+	extracted: readonly ExtractedAttachment[],
+): string[] {
+	const found = new Set<string>();
+	const add = (text: string | undefined): void => {
+		if (!text) return;
+		for (const item of redactSensitive(text).redactions) found.add(item);
+	};
+	add(subject);
+	add(content);
+	for (const attachment of attachments) add(attachment.filename);
+	for (const item of extracted) {
+		add(item.filename);
+		add(item.text);
+	}
+	if (category === 'otp') found.add('otp');
+	return [...found].sort();
 }
 
 function formatAttachmentSection(
@@ -1094,4 +1172,4 @@ function clamp(value: unknown, min: number, max: number): number {
 }
 
 // 保留给测试：确认 UID 数值归一化与状态模块一致。
-export const __testing = { toUid, docIdFor, normalizeConfig };
+export const __testing = { toUid, docIdFor, normalizeConfig, mailboxLink };

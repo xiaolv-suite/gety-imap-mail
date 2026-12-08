@@ -161,6 +161,13 @@ function childrenBlocks(node: any): string {
 	return [...node.childNodes].map((child: any) => block(child)).join('');
 }
 
+function escapeImageAlt(value: string): string {
+	return String(value ?? '')
+		.replace(/[\r\n\t]+/g, ' ')
+		.replace(/[[\]()<>`\\]/g, (char) => `\\${char}`)
+		.trim();
+}
+
 function tidy(markdown: string): string {
 	return markdown
 		.replace(/[ \t]+\n/g, '\n')
@@ -212,13 +219,12 @@ export function htmlToMarkdown(
 		}
 		imagesStripped += 1;
 		if (options.keepImageAlt && imagesStripped <= maxImages) {
-			const alt = (img.getAttribute('alt') ?? '').trim();
-			if (alt) {
-				const text = document.createTextNode(`[图片：${alt}]`);
-				img.replaceWith(text);
-			} else {
-				img.remove();
-			}
+			const rawAlt = (img.getAttribute('alt') ?? '').trim();
+			const alt = rawAlt && !/https?:\/\/|www\./i.test(rawAlt)
+				? escapeImageAlt(rawAlt)
+				: '';
+			const text = document.createTextNode(alt ? `[图片：${alt}]` : '[图片]');
+			img.replaceWith(text);
 		} else {
 			img.remove();
 		}

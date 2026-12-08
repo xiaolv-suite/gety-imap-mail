@@ -1,0 +1,19 @@
+From: friend@example.com
+To: demo@example.com
+Subject: 周末照片
+Date: Mon, 07 Dec 2026 10:00:00 +0800
+Message-ID: <images@example.com>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body><p>看看这些照片</p><p>图片 1</p><img src="https://cdn.example.com/1.png" alt="图1">
+<p>图片 2</p><img src="https://cdn.example.com/2.png" alt="图2">
+<p>图片 3</p><img src="https://cdn.example.com/3.png" alt="图3">
+<p>图片 4</p><img src="https://cdn.example.com/4.png" alt="图4">
+<p>图片 5</p><img src="https://cdn.example.com/5.png" alt="图5">
+<p>图片 6</p><img src="https://cdn.example.com/6.png" alt="图6">
+<p>图片 7</p><img src="https://cdn.example.com/7.png" alt="图7">
+<p>图片 8</p><img src="https://cdn.example.com/8.png" alt="图8">
+<p>图片 9</p><img src="https://cdn.example.com/9.png" alt="图9">
+<p>图片 10</p><img src="https://cdn.example.com/10.png" alt="图10">
+<p>图片 11</p><img src="https://cdn.example.com/11.png" alt="图11"></body></html>

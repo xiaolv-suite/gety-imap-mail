@@ -133,7 +133,12 @@ export async function parseEmail(
 	const plain = (email.text ?? '').trim();
 	const html = (email.html ?? '').trim();
 	let htmlResult: ReturnType<typeof htmlToMarkdown> | null = null;
-	if (html) htmlResult = htmlToMarkdown(html);
+	if (html) {
+		htmlResult = htmlToMarkdown(html, {
+			keepImageAlt: ctx.keepImageAlt === true,
+			maxImageCount: ctx.maxImageCount ?? 10,
+		});
+	}
 	if (htmlResult?.warnings.length) warnings.push(...htmlResult.warnings);
 
 	const htmlMarkdown = htmlResult?.markdown.trim() ?? '';

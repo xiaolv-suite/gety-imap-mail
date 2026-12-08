@@ -9,12 +9,12 @@ Content-Type: multipart/mixed; boundary="BOUNDARY"
 --BOUNDARY
 Content-Type: text/plain; charset=utf-8
 
-验证码 2025，5 分钟内有效。
+验证码 2025，5 分钟内有效。https://x.com/?token=abc123&id=42
 
 --BOUNDARY
 Content-Type: text/plain; name="receipt-2025.txt"
 Content-Transfer-Encoding: base64
 Content-Disposition: attachment; filename="receipt-2025.txt"
 
-6aqM6K+B56CBIDIwMjUg5peg5pWI5pel5pyfIDIwMjUtOTktOTkg5ZCI5rOV5pel5pyfIDIwMjYtMTItMDcg5Y+R56Wo5Y+3IDI2MzMyMDAwMDEwNjkyMTQzNTY2
+6aqM6K+B56CBIDIwMjUg5peg5pWI5pel5pyfIDIwMjUtOTktOTkg5ZCI5rOV5pel5pyfIDIwMjYtMTItMDcg5Y+R56Wo5Y+3IDI2MzMyMDAwMDEwNjkyMTQzNTY2IOmTvuaOpSBodHRwczovL3guY29tLz90b2tlbj1hYmMxMjMmaWQ9NDI=
 --BOUNDARY--

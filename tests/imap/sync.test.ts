@@ -771,10 +771,93 @@ Deno.test('sync: four-digit OTP and invalid dates are redacted', async () => {
 		assert(!payload.includes('2025'), 'four-digit OTP/invalid date leaked');
 		assert(payload.includes('2026-12-07'), 'valid date kept');
 		assert(payload.includes('26332000010692143566'), 'invoice number kept');
+		assert(!payload.includes('abc123'), 'url token leaked');
+		const metadata = docs[0].metadata as unknown as Record<string, unknown>;
+		assert(String(metadata.redactions).includes('url-token'));
+		assert(String(metadata.redactions).includes('otp'));
 	} finally {
 		await server.close();
 		await Deno.remove(dataDir, { recursive: true });
 	}
+});
+
+Deno.test('sync: HTML images become at most 10 placeholders', async () => {
+	const server = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		const raw = await Deno.readFile(
+			new URL('../fixtures/mail/html-images.eml', import.meta.url),
+		);
+		server.append('INBOX', raw);
+		const results = await poll(connector(server.port, dataDir));
+		const docs = upserts(results).filter((doc) => doc != null);
+		const content = docs[0].content ?? '';
+		assertEquals((content.match(/\[图片/g) ?? []).length, 10);
+		assert(!content.includes('cdn.example.com'));
+	} finally {
+		await server.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('mailbox links: provider-specific, none for custom', () => {
+	const meta = { message_id: '<a@b>', subject: 'hello' };
+	const qq = __testing.mailboxLink('imap.qq.com', meta, {});
+	assert(qq.includes('https://mail.qq.com/'));
+	assert(!qq.includes('rfc822msgid'));
+	const gmail = __testing.mailboxLink('imap.gmail.com', meta, {});
+	assert(gmail.includes('mail.google.com'));
+	assert(gmail.includes('rfc822msgid'));
+	const custom = __testing.mailboxLink('127.0.0.1', meta, {});
+	assertEquals(custom, '');
+});
+
+Deno.test('sync: malicious image alt cannot inject links', async () => {
+	const server = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		const raw = await Deno.readFile(
+			new URL('../fixtures/mail/html-alt-injection.eml', import.meta.url),
+		);
+		server.append('INBOX', raw);
+		const results = await poll(connector(server.port, dataDir));
+		const docs = upserts(results).filter((doc) => doc != null);
+		const content = docs[0].content ?? '';
+		assert(!content.includes('](https'));
+		assert(!content.includes('<https://evil.test>'));
+		assert(!content.includes('https://cdn.example.com'));
+		assert(!content.includes('https://evil.test/raw'));
+		assert((content.match(/\[图片\]/g) ?? []).length >= 2);
+	} finally {
+		await server.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('mailbox links: exact Gmail hosts and subject escaping', () => {
+	const meta = {
+		message_id: '<a@b>',
+		subject: '<https://evil.test> [x](y)',
+	};
+	assertEquals(__testing.mailboxLink('evilgmail.com', meta, {}), '');
+	assertEquals(__testing.mailboxLink('notgooglemail.com', meta, {}), '');
+	assertEquals(
+		__testing.mailboxLink('imap.gmail.com', { subject: 'hi' }, {}),
+		'',
+	);
+	const qq = __testing.mailboxLink('imap.qq.com', meta, {});
+	assert(qq.includes('mail.qq.com'));
+	assert(!qq.includes('<https://evil.test>'));
+	assert(!qq.includes('](y)'));
+	assert(qq.includes('\\<'));
 });
 
 Deno.test('config: provider preset and duplicate accounts', () => {

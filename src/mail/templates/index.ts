@@ -688,11 +688,15 @@ export function sanitizeEmailTitle(
 export function renderEmail(parsed: ParsedEmail): RenderedEmail {
 	const classification = classifyEmail(parsed);
 	const rendered = renderTemplate(classification.category, parsed);
+	const contentWithImages = classification.category === 'personal' ||
+			classification.category === 'other'
+		? rendered.content
+		: rendered.content.replace(/\[图片(?::[^\]]*)?\]/g, '');
 	const lowHint = categoryHintFor(classification);
 	return {
 		...rendered,
 		title: sanitizeEmailTitle(rendered.title, classification.category),
-		content: lowHint ? `${lowHint}\n\n${rendered.content}` : rendered.content,
+		content: lowHint ? `${lowHint}\n\n${contentWithImages}` : contentWithImages,
 		metadata: {
 			...parsed.metadata,
 			subject: sanitizeEmailSubject(

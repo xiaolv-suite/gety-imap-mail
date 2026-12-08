@@ -99539,6 +99539,9 @@ function childrenBlocks(node) {
     ...node.childNodes
   ].map((child) => block(child)).join("");
 }
+function escapeImageAlt(value) {
+  return String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/[[\]()<>`\\]/g, (char) => `\\${char}`).trim();
+}
 function tidy(markdown) {
   return markdown.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }
@@ -99580,13 +99583,10 @@ function htmlToMarkdown(html, options = {}) {
     }
     imagesStripped += 1;
     if (options.keepImageAlt && imagesStripped <= maxImages) {
-      const alt = (img.getAttribute("alt") ?? "").trim();
-      if (alt) {
-        const text = document2.createTextNode(`[\u56FE\u7247\uFF1A${alt}]`);
-        img.replaceWith(text);
-      } else {
-        img.remove();
-      }
+      const rawAlt = (img.getAttribute("alt") ?? "").trim();
+      const alt = rawAlt && !/https?:\/\/|www\./i.test(rawAlt) ? escapeImageAlt(rawAlt) : "";
+      const text = document2.createTextNode(alt ? `[\u56FE\u7247\uFF1A${alt}]` : "[\u56FE\u7247]");
+      img.replaceWith(text);
     } else {
       img.remove();
     }
@@ -99700,7 +99700,12 @@ async function parseEmail(raw, ctx = {}) {
   const plain = (email.text ?? "").trim();
   const html = (email.html ?? "").trim();
   let htmlResult = null;
-  if (html) htmlResult = htmlToMarkdown(html);
+  if (html) {
+    htmlResult = htmlToMarkdown(html, {
+      keepImageAlt: ctx.keepImageAlt === true,
+      maxImageCount: ctx.maxImageCount ?? 10
+    });
+  }
   if (htmlResult?.warnings.length) warnings.push(...htmlResult.warnings);
   const htmlMarkdown = htmlResult?.markdown.trim() ?? "";
   const useHtml = Boolean(htmlMarkdown && (!plain || plain.length < PLAIN_SPARSE_CHARS && htmlMarkdown.length > plain.length * 3));
@@ -100806,13 +100811,14 @@ function sanitizeEmailTitle(title, category) {
 function renderEmail(parsed) {
   const classification = classifyEmail(parsed);
   const rendered = renderTemplate(classification.category, parsed);
+  const contentWithImages = classification.category === "personal" || classification.category === "other" ? rendered.content : rendered.content.replace(/\[图片(?::[^\]]*)?\]/g, "");
   const lowHint = categoryHintFor(classification);
   return {
     ...rendered,
     title: sanitizeEmailTitle(rendered.title, classification.category),
     content: lowHint ? `${lowHint}
 
-${rendered.content}` : rendered.content,
+${contentWithImages}` : contentWithImages,
     metadata: {
       ...parsed.metadata,
       subject: sanitizeEmailSubject(parsed.metadata.subject, classification.category),
@@ -133927,7 +133933,9 @@ var ImapMailConnector = class extends Connector {
           folder,
           uid: meta.uid,
           uidValidity,
-          accountId: account.accountId
+          accountId: account.accountId,
+          keepImageAlt: true,
+          maxImageCount: 10
         });
         const rendered = renderEmail(parsed);
         const attachments = parsed.metadata.attachments ?? [];
@@ -133946,10 +133954,14 @@ var ImapMailConnector = class extends Connector {
             text: sanitize(item.text)
           } : {}
         }));
-        const safeContent = category === "otp" ? hideOtpPreservingDates(rendered.content) : redactSensitive(maskCardLikeNumbers(rendered.content)).text;
-        const content = attachments.length > 0 ? `${safeContent}
-
-${formatAttachmentSection(safeAttachments, safeExtracted)}` : safeContent;
+        const safeContent = category === "otp" ? hideOtpPreservingDates(redactSensitive(maskCardLikeNumbers(rendered.content)).text) : redactSensitive(maskCardLikeNumbers(rendered.content)).text;
+        const mailboxLine = attachments.length > 0 ? mailboxLink(account.host, parsed.metadata, rendered.metadata) : "";
+        const content = [
+          safeContent,
+          mailboxLine,
+          attachments.length > 0 ? formatAttachmentSection(safeAttachments, safeExtracted) : ""
+        ].filter(Boolean).join("\n\n");
+        const redactions = collectRedactions(category, parsed.metadata.subject, parsed.content, attachments, extracted);
         return {
           id,
           title: rendered.title,
@@ -133963,6 +133975,9 @@ ${formatAttachmentSection(safeAttachments, safeExtracted)}` : safeContent;
             ...attachments.length > 0 ? {
               attachments: safeAttachments,
               attachment_names: safeAttachments.map((item) => item.filename).filter(Boolean)
+            } : {},
+            ...redactions.length > 0 ? {
+              redactions: redactions.join(",")
             } : {}
           })
         };
@@ -134083,6 +134098,67 @@ function attachmentBytes(content, encoding) {
   }
   if (content instanceof Uint8Array) return content;
   return new Uint8Array(content);
+}
+function escapeMarkdownText(value) {
+  return String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/[\\`[\]()<>]/g, (char) => `\\${char}`).trim();
+}
+function mailboxLink(host, parsedMetadata, renderedMetadata) {
+  const name = host.toLowerCase();
+  const subject = escapeMarkdownText((renderedMetadata.subject ?? parsedMetadata.subject ?? "").slice(0, 60));
+  const label = subject ? `\uFF08\u53EF\u641C\u4E3B\u9898\uFF1A${subject}\uFF09` : "";
+  if (name === "imap.gmail.com" || name === "imap.googlemail.com") {
+    const messageId = parsedMetadata.message_id;
+    if (!messageId) return "";
+    const query2 = encodeURIComponent(`rfc822msgid:${messageId}`);
+    return `- \u539F\u90AE\u7BB1\u67E5\u770B\uFF1A[\u5728\u539F\u90AE\u7BB1\u6253\u5F00\u8FD9\u5C01](https://mail.google.com/mail/u/0/#search/${query2})`;
+  }
+  const map = {
+    "imap.qq.com": [
+      "https://mail.qq.com/",
+      "QQ \u90AE\u7BB1"
+    ],
+    "imap.foxmail.com": [
+      "https://mail.qq.com/",
+      "QQ \u90AE\u7BB1"
+    ],
+    "imap.163.com": [
+      "https://mail.163.com/",
+      "163 \u90AE\u7BB1"
+    ],
+    "imap.126.com": [
+      "https://mail.126.com/",
+      "126 \u90AE\u7BB1"
+    ],
+    "imap.mail.me.com": [
+      "https://www.icloud.com/mail",
+      "iCloud \u90AE\u7BB1"
+    ],
+    "imap.fastmail.com": [
+      "https://app.fastmail.com/mail",
+      "Fastmail"
+    ]
+  };
+  const entry = map[name];
+  if (!entry) return "";
+  return `- \u539F\u90AE\u7BB1\u67E5\u770B\uFF1A[\u6253\u5F00 ${entry[1]}](${entry[0]})${label}`;
+}
+function collectRedactions(category, subject, content, attachments, extracted) {
+  const found = /* @__PURE__ */ new Set();
+  const add2 = (text) => {
+    if (!text) return;
+    for (const item of redactSensitive(text).redactions) found.add(item);
+  };
+  add2(subject);
+  add2(content);
+  for (const attachment of attachments) add2(attachment.filename);
+  for (const item of extracted) {
+    add2(item.filename);
+    add2(item.text);
+  }
+  if (category === "otp") found.add("otp");
+  return [
+    ...found
+  ].sort();
 }
 function formatAttachmentSection(attachments, extracted) {
   const lines = [
@@ -134320,7 +134396,8 @@ function clamp2(value, min, max2) {
 var __testing = {
   toUid,
   docIdFor,
-  normalizeConfig
+  normalizeConfig,
+  mailboxLink
 };
 export {
   __testing,
