@@ -3,9 +3,8 @@
 # npm token: the trusted publisher of the package on npmjs.com names this
 # repository and this file, so keep it npm-publish.yml.
 #
-# Disabled on tag pushes until npm is set up: the first `npm publish` has to be
-# done by hand and the trusted publisher configured, otherwise every tag leaves
-# a failed run. To publish from here, run this workflow manually on the tag
+# Enabled on tag pushes after the package was first published by hand and the
+# trusted publisher was configured. You can still run it manually on a tag
 # (Actions -> Publish to npm -> Run workflow -> select the tag ref).
 #
 # Not part of release.yml: other repositories call release.yml, and a caller
@@ -20,9 +19,8 @@ name: Publish to npm
 
 on:
   workflow_dispatch:
-  # npm 首发前保持关闭；配置好 npm 包与 trusted publisher 后再启用：
-  # push:
-  #   tags: ['v*']
+  push:
+    tags: ['v*']
 
 permissions: {}
 
