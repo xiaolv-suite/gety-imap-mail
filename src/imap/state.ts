@@ -2,9 +2,11 @@
  * IMAP 增量同步状态（纯数据 + 纯函数）。
  *
  * 设计约束（topic#87）：
- * - state 只保存每文件夹的游标，不保存 UID 列表；UID 列表在 dataDir 快照里。
+ * - 每个文件夹只保存游标，不保存 UID 列表；UID 列表在 dataDir 快照里。
  * - 删除只按「已索引 UID 快照 vs 当前 UID SEARCH ALL」对比，禁止用 UID 缺口推断。
  * - 全量删除扫描固定 24h 或 20 轮，取先到者（v1 不加配置项）。
+ * - 文件夹游标很小；线程/OTP 记录另有预算（线程 2000、全局 20000 个 id、
+ *   OTP 500 条），整份 state 必须远低于 Gety 的 16 MiB 上限。
  */
 
 export const STATE_VERSION = 1 as const;
@@ -22,6 +24,8 @@ export interface BackfillState {
 export interface FolderState {
 	/** 服务器返回的 UIDVALIDITY，按字符串保存，避免大整数精度问题。 */
 	uidValidity: string;
+	/** 同步该文件夹的账号；账号槽位换了邮箱时据此重置，避免沿用旧游标。 */
+	accountId?: string;
 	/** 已处理的最大 UID（新邮件游标）。 */
 	lastUid: number;
 	/** 上次成功完成全量 UID 对比的时间（RFC3339）。 */
@@ -66,7 +70,9 @@ export interface ThreadState {
 	subject: string;
 	count: number;
 	lastDate: string;
-	/** 已计数的消息 doc id（每线程最多 200 个，重投去重用）。 */
+	/** 会话所属账号（用于删除账号时清理父文档）。 */
+	accountId?: string;
+	/** 已计数的消息 message-id（每线程最多 50 个，重投去重用）。 */
 	ids?: string[];
 }
 
@@ -121,10 +127,12 @@ export function createFolderState(
 	uidNext: number,
 	sinceDays: number,
 	now: number = Date.now(),
+	accountId?: string,
 ): FolderState {
 	const lastUid = initialLastUid(uidNext);
 	return {
 		uidValidity: String(uidValidity),
+		...(accountId ? { accountId } : {}),
 		lastUid,
 		lastFullScanAt: new Date(now).toISOString(),
 		pollsSinceFullScan: 0,
@@ -176,6 +184,9 @@ export function normalizeState(raw: unknown): ImapState {
 			: undefined;
 		folders[key] = {
 			uidValidity,
+			...(typeof folder.accountId === 'string' && folder.accountId.trim()
+				? { accountId: folder.accountId.trim() }
+				: {}),
 			lastUid,
 			lastFullScanAt: typeof folder.lastFullScanAt === 'string'
 				? folder.lastFullScanAt
@@ -303,8 +314,13 @@ function normalizeThreads(
 			subject: value.subject,
 			count: toUid(value.count),
 			lastDate: value.lastDate,
+			...(typeof value.accountId === 'string' && value.accountId.trim()
+				? { accountId: value.accountId.trim() }
+				: {}),
 			ids: Array.isArray(value.ids)
-				? value.ids.filter((item): item is string => typeof item === 'string')
+				? value.ids
+					.filter((item): item is string => typeof item === 'string')
+					.slice(-50)
 				: [],
 		};
 	}
@@ -433,7 +449,7 @@ export function completeFullScan(
 	};
 }
 
-/** state 必须保持精简：默认 <64 KiB（50 个文件夹也远低于此）。 */
+/** state 必须保持精简：文件夹游标很小；线程/OTP 预算见文件头，整体须远低于 16 MiB。 */
 export function estimateStateBytes(state: ImapState): number {
 	return new TextEncoder().encode(JSON.stringify(state)).byteLength;
 }

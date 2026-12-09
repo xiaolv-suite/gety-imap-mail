@@ -1,7 +1,8 @@
 {
 	"name": "xiaolv-imap-mail",
-	"version": "0.3.2",
+	"version": "0.3.3",
 	"description": "只读同步 IMAP 邮箱（163/126/QQ/Gmail/iCloud/Fastmail/自建），可选 3 个账号，按账单/发票/通知等类别整理并索引为 Markdown。Index IMAP mailboxes as searchable Markdown documents.",
+	"license": "Apache-2.0",
 	"keywords": [
 		"gety",
 		"gety-connector"
@@ -28,7 +29,7 @@
 	"gety": {
 		"id": "xiaolv-imap-mail",
 		"name": "IMAP 邮箱",
-		"version": "0.3.2",
+		"version": "0.3.3",
 		"min_gety_app_version": "0.7.0",
 		"sync_version": 3,
 		"capabilities": [
@@ -177,7 +178,7 @@
 					"title": "提取附件文本",
 					"type": "checkbox",
 					"default_value": true,
-					"description": "仅提取 PDF/DOCX/TXT 与发票 XML 的文本用于搜索，不能下载附件；XLSX 暂停（v0.3.1 再开）；关闭后只列附件名。"
+					"description": "仅提取 PDF/DOCX/TXT 与发票 XML 的文本用于搜索，不能下载附件；XLSX 暂未开启；关闭后只列附件名。"
 				},
 				{
 					"id": "p2_provider",

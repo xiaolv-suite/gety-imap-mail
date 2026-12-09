@@ -18,4 +18,4 @@ jobs:
           deno-version: v2.9.x
 
       - name: Verify
-        run: deno task verify
+        run: deno task verify:ci

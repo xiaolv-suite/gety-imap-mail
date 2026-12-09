@@ -38,7 +38,7 @@ export const DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_MAX_TOTAL_BYTES = 20 * 1024 * 1024;
 export const DEFAULT_MAX_CHARS = 20_000;
 export const DEFAULT_MAX_PDF_PAGES = 10;
-/** v0.3 安全取舍：XLSX 解析器暂不暴露给不可信邮件，v0.3.1 审计后再开。 */
+/** 安全取舍：XLSX 解析器暂不暴露给不可信邮件，等独立安全审计后再开启。 */
 export const ENABLE_XLSX = false;
 export const DEFAULT_TIMEOUT_MS = 10_000;
 /** XML 发票预扫描上限：超过该大小的 XML 不参与“优先 XML”判断。 */
@@ -152,7 +152,7 @@ export async function extractAttachments(
 				...base,
 				skipped: true,
 				reason: 'unsupported-type',
-				note: 'XLSX 提取在 v0.3 暂停，v0.3.1 再开',
+				note: 'XLSX 提取暂未开启',
 			});
 			continue;
 		}

@@ -31,7 +31,7 @@ import {
 const MANIFEST = 'manifest.json';
 const DEFAULT_OUT_DIR = 'release';
 // Shipped with every package (local and tag builds) when present.
-const DEFAULT_INCLUDES = ['THIRD_PARTY_NOTICES.md'];
+const DEFAULT_INCLUDES = ['LICENSE', 'THIRD_PARTY_NOTICES.md'];
 // Gety's limits for a Release package.
 const MAX_ZIP_BYTES = 100 * 1024 * 1024;
 const MAX_ENTRIES = 20_000;

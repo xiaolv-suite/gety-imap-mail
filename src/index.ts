@@ -8,7 +8,9 @@ import {
 } from '@gety-ai/connector-sdk';
 import PostalMime, { type Email } from 'postal-mime';
 import type { ManifestConfig } from './gen/manifest.d.ts';
+import { MANIFEST_VERSION } from './gen/version.ts';
 import {
+	type AccountDiagnostics,
 	advanceBackfill,
 	advanceIncremental,
 	bumpPollCounter,
@@ -43,6 +45,7 @@ import {
 	emptySnapshot,
 	loadSnapshot,
 	removedUids,
+	removeSnapshot,
 	removeSnapshotEntries,
 	resetSnapshot,
 	saveSnapshot,
@@ -110,6 +113,21 @@ export default class ImapMailConnector
 			[];
 		const nowIso = new Date().toISOString();
 		state.diagnostics ??= { accounts: {} };
+		const activeSlots = new Set(
+			config.accounts.map((account) => account.slot),
+		);
+		// 账号被移出配置：删除它的文档、快照、线程父文档与诊断，避免隐私残留。
+		for (const [key, entry] of Object.entries(state.diagnostics.accounts)) {
+			if (activeSlots.has(entry.slot)) continue;
+			yield* this.#cleanupAccount(state, key, entry);
+		}
+		// 同一槽位换了邮箱：按旧身份清理后，再按新账号重新同步。
+		for (const account of config.accounts) {
+			const entry = state.diagnostics.accounts[String(account.slot)];
+			if (!entry?.username || !entry.host) continue;
+			if (`${entry.username}@${entry.host}` === account.accountId) continue;
+			yield* this.#cleanupAccount(state, String(account.slot), entry);
+		}
 		for (const account of config.accounts) {
 			const key = String(account.slot);
 			const entry = state.diagnostics.accounts[key] ?? {
@@ -160,10 +178,9 @@ export default class ImapMailConnector
 					signal,
 				});
 				const folders = await session.list();
-				// 每个账号一份预算，跨该账号的所有文件夹共用。
-				const budget = { remaining: config.maxMessages };
+				// 先解析全部配置文件夹：任一缺失就让该账号失败，不做删除，避免误删。
+				const resolved: Array<{ folder: MailFolder; namespace: string }> = [];
 				for (const requested of config.folders) {
-					signal.throwIfAborted();
 					const folder = resolveFolder(requested, folders);
 					if (!folder) {
 						throw new Error(
@@ -176,6 +193,42 @@ export default class ImapMailConnector
 					const namespace = account.slot === 1
 						? folder.wire
 						: `${account.accountId}#${account.slot}#${folder.wire}`;
+					resolved.push({ folder, namespace });
+				}
+				// 文件夹从配置移除：删除它的文档、快照与诊断行。
+				const activeNamespaces = new Set(
+					resolved.map((item) => folderKey(item.namespace)),
+				);
+				for (const [key, folderState] of Object.entries(state.folders)) {
+					if (folderState.accountId !== account.accountId) continue;
+					if (activeNamespaces.has(key)) continue;
+					const snapshot = await loadSnapshot(this.dataDir, key);
+					if (snapshot.status === 'ok') {
+						yield* this.#deleteBatches(
+							docIdsForUids(
+								snapshot.snapshot,
+								snapshot.snapshot.entries.keys(),
+							),
+						);
+					}
+					await removeSnapshot(this.dataDir, key);
+					delete state.folders[key];
+					const diagEntry = state.diagnostics?.accounts[String(account.slot)];
+					if (diagEntry) {
+						for (const namespace of Object.keys(diagEntry.folders)) {
+							if (folderKey(namespace) === key) {
+								delete diagEntry.folders[namespace];
+							}
+						}
+					}
+					console.info(
+						`IMAP: 账号 ${account.slot} 文件夹 ${key} 已不在配置中，删除其文档`,
+					);
+				}
+				// 每个账号一份预算，跨该账号的所有文件夹共用。
+				const budget = { remaining: config.maxMessages };
+				for (const { folder, namespace } of resolved) {
+					signal.throwIfAborted();
 					currentNamespace = namespace;
 					console.info(
 						`IMAP: 账号 ${account.slot} (${account.username}) syncing ${folder.decoded}`,
@@ -272,12 +325,15 @@ export default class ImapMailConnector
 			folderState.uidValidity !== validity;
 		const uidNextRolledBack = folderState != null &&
 			needsUidNextReset(folderState, status.uidNext);
+		// 槽位换了邮箱：doc id 与快照都含账号，直接按重建处理，避免沿用旧游标。
+		const accountChanged = folderState?.accountId !== undefined &&
+			folderState.accountId !== account.accountId;
 
-		if (validityChanged || uidNextRolledBack) {
+		if (validityChanged || uidNextRolledBack || accountChanged) {
 			const known = snapshotState?.entries ?? new Map<number, string>();
 			if (!snapshotState || known.size === 0) {
 				console.info(
-					`IMAP: 账号 ${account.slot} ${folder.decoded} UIDVALIDITY 变化但本地 UID 快照缺失/为空，旧文档未能删除；重建后可能有残留，可在 Gety 里执行「重建索引」`,
+					`IMAP: 账号 ${account.slot} ${folder.decoded} 账号或 UIDVALIDITY 变化但本地 UID 快照缺失/为空，旧文档未能删除；重建后可能有残留，可在 Gety 里执行「重建索引」`,
 				);
 			}
 			yield* this.#deleteBatches(
@@ -298,10 +354,16 @@ export default class ImapMailConnector
 				validity,
 				status.uidNext,
 				config.sinceDays,
+				Date.now(),
+				account.accountId,
 			);
 			state.folders[key] = folderState;
 			console.info(
-				`IMAP: 账号 ${account.slot} ${folder.decoded} uidvalidity -> ${validity}, rebuilt`,
+				`IMAP: 账号 ${account.slot} ${folder.decoded} ${
+					accountChanged
+						? `account -> ${account.accountId}`
+						: `uidvalidity -> ${validity}`
+				}, rebuilt`,
 			);
 		} else if (!folderState) {
 			if (
@@ -323,6 +385,8 @@ export default class ImapMailConnector
 				validity,
 				status.uidNext,
 				config.sinceDays,
+				Date.now(),
+				account.accountId,
 			);
 			state.folders[key] = folderState;
 			console.info(
@@ -339,7 +403,14 @@ export default class ImapMailConnector
 				validity,
 				status.uidNext,
 				config.sinceDays,
+				Date.now(),
+				account.accountId,
 			);
+			state.folders[key] = folderState;
+		}
+		// 旧版本 state 没有 accountId：首次同步时补上，之后才能按账号清理/重置。
+		if (folderState && folderState.accountId !== account.accountId) {
+			folderState = { ...folderState, accountId: account.accountId };
 			state.folders[key] = folderState;
 		}
 
@@ -473,6 +544,8 @@ export default class ImapMailConnector
 					validity,
 					status.uidNext,
 					config.sinceDays,
+					Date.now(),
+					account.accountId,
 				);
 				state.folders[key] = folderState;
 				console.info(
@@ -521,6 +594,52 @@ export default class ImapMailConnector
 			if (slice.length === 0) continue;
 			yield { updates: slice.map((id) => del(id)) };
 		}
+	}
+
+	/** 旧账号身份失效（移出配置或同槽位换邮箱）：删文档、快照、线程父文档与诊断。 */
+	async *#cleanupAccount(
+		state: ImapState,
+		key: string,
+		entry: AccountDiagnostics,
+	): AsyncGenerator<PollResult, void, unknown> {
+		const accountId = `${entry.username}@${entry.host}`;
+		const namespaces = new Set<string>();
+		for (const namespace of Object.keys(entry.folders)) {
+			namespaces.add(folderKey(namespace));
+		}
+		for (const [folder, folderState] of Object.entries(state.folders)) {
+			if (folderState.accountId === accountId) {
+				namespaces.add(folderKey(folder));
+			}
+		}
+		let deleted = 0;
+		for (const namespace of namespaces) {
+			const snapshot = await loadSnapshot(this.dataDir, namespace);
+			if (snapshot.status === 'ok') {
+				const ids = docIdsForUids(
+					snapshot.snapshot,
+					snapshot.snapshot.entries.keys(),
+				);
+				deleted += ids.length;
+				yield* this.#deleteBatches(ids);
+			} else if (snapshot.status === 'invalid') {
+				console.info(
+					`IMAP: 账号 ${entry.slot} ${namespace} UID 快照损坏，旧文档可能残留；可在 Gety 里执行「重建索引」`,
+				);
+			}
+			await removeSnapshot(this.dataDir, namespace);
+			delete state.folders[namespace];
+		}
+		const threads = state.threads ?? {};
+		for (const [threadId, thread] of Object.entries(threads)) {
+			if (thread.accountId !== accountId) continue;
+			yield { updates: [del(`mail:thread:${threadId}`)] };
+			delete threads[threadId];
+		}
+		delete state.diagnostics?.accounts[key];
+		console.info(
+			`IMAP: 账号 ${entry.slot} 旧账号状态已清理，删除 ${deleted} 篇文档及本地状态`,
+		);
 	}
 
 	async #rebuildSnapshot(
@@ -931,7 +1050,11 @@ function updateThreadState(
 			metadata.message_id.trim()
 		? metadata.message_id.trim()
 		: doc.id;
+	const accountId = typeof metadata.account_id === 'string'
+		? metadata.account_id.trim()
+		: '';
 	if (previous?.ids?.includes(dedupeKey)) {
+		if (accountId && !previous.accountId) previous.accountId = accountId;
 		return;
 	}
 	if (!previous && Object.keys(state.threads).length >= 2000) {
@@ -949,6 +1072,9 @@ function updateThreadState(
 		subject,
 		count: (previous?.count ?? 0) + 1,
 		lastDate: previous && previous.lastDate > date ? previous.lastDate : date,
+		...(previous?.accountId || accountId
+			? { accountId: previous?.accountId ?? accountId }
+			: {}),
 		ids,
 	};
 	enforceThreadIdBudget(state);
@@ -1340,7 +1466,7 @@ export function normalizeConfig(config: ManifestConfig): NormalizedConfig {
 		sinceDays,
 		maxMessages,
 		verifyTls,
-		appVersion: '0.3.0',
+		appVersion: MANIFEST_VERSION || '0.0.0',
 	};
 }
 

@@ -684,7 +684,7 @@ Deno.test('sync: extracts PDF invoice text into content', async () => {
 	}
 });
 
-Deno.test('sync: disabled XLSX shows the v0.3.1 note', async () => {
+Deno.test('sync: disabled XLSX shows the note', async () => {
 	const server = await startFakeImap({
 		tls: { cert, key },
 		username: 'demo@example.com',
@@ -700,7 +700,7 @@ Deno.test('sync: disabled XLSX shows the v0.3.1 note', async () => {
 		const docs = upserts(results).filter((doc) => doc != null);
 		const content = docs[0].content ?? '';
 		assert(content.includes('sheet.xlsx'));
-		assert(content.includes('v0.3.1 再开'));
+		assert(content.includes('XLSX 提取暂未开启'));
 	} finally {
 		await server.close();
 		await Deno.remove(dataDir, { recursive: true });
@@ -1139,4 +1139,295 @@ Deno.test('diagnostics: all-failed poll keeps the same timestamp', () => {
 	);
 	assertEquals(first.doc_updated_at, second.doc_updated_at);
 	assertEquals(second.doc_updated_at, '1970-01-01T00:00:00.000Z');
+});
+Deno.test('sync: primary account change resets the folder cursor', async () => {
+	const server1 = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo1@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		server1.append('INBOX', 'Subject: old\r\n\r\nold');
+		const first = await poll(
+			connector(server1.port, dataDir, null, 200, {
+				username: 'demo1@example.com',
+			}),
+		);
+		const firstState = first.at(-1)?.state as {
+			folders: Record<string, { accountId?: string }>;
+		};
+		assertEquals(
+			firstState.folders.INBOX.accountId,
+			'demo1@example.com@127.0.0.1',
+		);
+		await server1.close();
+
+		const server2 = await startFakeImap({
+			tls: { cert, key },
+			username: 'demo2@example.com',
+			password: 'test-token',
+		});
+		try {
+			server2.append('INBOX', 'Subject: a\r\n\r\nA');
+			server2.append('INBOX', 'Subject: b\r\n\r\nB');
+			server2.append('INBOX', 'Subject: c\r\n\r\nC');
+			const second = await poll(
+				connector(server2.port, dataDir, firstState, 200, {
+					username: 'demo2@example.com',
+				}),
+			);
+			assertEquals(upserts(second).length, 3);
+			const secondState = second.at(-1)?.state as {
+				folders: Record<string, { accountId?: string }>;
+			};
+			assertEquals(
+				secondState.folders.INBOX.accountId,
+				'demo2@example.com@127.0.0.1',
+			);
+		} finally {
+			await server2.close();
+		}
+	} finally {
+		await server1.close().catch(() => undefined);
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('sync: removing a backup account deletes its docs and state', async () => {
+	const server1 = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+	});
+	const server2 = await startFakeImap({
+		tls: { cert, key },
+		username: 'backup@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		server1.append('INBOX', 'Subject: primary\r\n\r\nP');
+		server2.append('INBOX', 'Subject: backup\r\n\r\nB');
+		const first = await poll(
+			connector(server1.port, dataDir, null, 200, {
+				p2_provider: 'custom',
+				p2_username: 'backup@example.com',
+				p2_password: 'test-token',
+				p2_server: `127.0.0.1:${server2.port}`,
+			}),
+		);
+		const firstDocs = upserts(first).filter((
+			doc,
+		): doc is NonNullable<typeof doc> => doc != null);
+		assertEquals(firstDocs.length, 2);
+		const backupIds = firstDocs
+			.filter((doc) =>
+				(doc.metadata as Record<string, unknown>).account_slot === 2
+			)
+			.map((doc) => doc.id);
+		assertEquals(backupIds.length, 1);
+		const firstState = first.at(-1)?.state;
+
+		const second = await poll(
+			connector(server1.port, dataDir, firstState),
+		);
+		const deleted = new Set(deletes(second));
+		for (const id of backupIds) assert(deleted.has(id));
+		const secondState = second.at(-1)?.state as {
+			folders: Record<string, unknown>;
+			diagnostics: { accounts: Record<string, unknown> };
+			threads?: Record<string, { accountId?: string }>;
+		};
+		assertEquals(Object.keys(secondState.folders), ['INBOX']);
+		assertEquals(Object.keys(secondState.diagnostics.accounts), ['1']);
+		const threads = Object.values(secondState.threads ?? {});
+		assert(
+			threads.every((thread) =>
+				thread.accountId !== 'backup@example.com@127.0.0.1'
+			),
+		);
+		const diagnostics = allUpserts(second).find((doc) =>
+			doc?.id === 'mail:diagnostics'
+		);
+		assert(diagnostics);
+		assert(
+			!String(diagnostics.content).includes('backup@example.com'),
+			'diagnostics must drop the removed account',
+		);
+	} finally {
+		await server1.close();
+		await server2.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+Deno.test('sync: removing a configured folder deletes its docs', async () => {
+	const server = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+		folders: ['INBOX', 'Sent'],
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		server.append('INBOX', 'Subject: inbox\r\n\r\nI');
+		server.append('Sent', 'Subject: sent\r\n\r\nS');
+		const first = await poll(
+			connector(server.port, dataDir, null, 200, {
+				folders: 'INBOX,Sent',
+			}),
+		);
+		const docs = upserts(first).filter((
+			doc,
+		): doc is NonNullable<typeof doc> => doc != null);
+		assertEquals(docs.length, 2);
+		const sentIds = docs
+			.filter((doc) =>
+				(doc.metadata as Record<string, unknown>).folder === 'Sent'
+			)
+			.map((doc) => doc.id);
+		assertEquals(sentIds.length, 1);
+		const firstState = first.at(-1)?.state;
+
+		const second = await poll(
+			connector(server.port, dataDir, firstState),
+		);
+		const deleted = new Set(deletes(second));
+		for (const id of sentIds) assert(deleted.has(id));
+		const secondState = second.at(-1)?.state as {
+			folders: Record<string, unknown>;
+			diagnostics: {
+				accounts: Record<string, { folders: Record<string, unknown> }>;
+			};
+		};
+		assertEquals(Object.keys(secondState.folders), ['INBOX']);
+		const folderNames = Object.keys(
+			secondState.diagnostics.accounts['1'].folders,
+		);
+		assertEquals(folderNames, ['INBOX']);
+	} finally {
+		await server.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+Deno.test('sync: changing a backup account clears the old account', async () => {
+	const server1 = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+	});
+	const serverA = await startFakeImap({
+		tls: { cert, key },
+		username: 'backup1@example.com',
+		password: 'test-token',
+	});
+	const serverB = await startFakeImap({
+		tls: { cert, key },
+		username: 'backup2@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		server1.append('INBOX', 'Subject: primary\r\n\r\nP');
+		serverA.append('INBOX', 'Subject: old backup\r\n\r\nA');
+		serverB.append('INBOX', 'Subject: new backup\r\n\r\nB');
+		const first = await poll(
+			connector(server1.port, dataDir, null, 200, {
+				p2_provider: 'custom',
+				p2_username: 'backup1@example.com',
+				p2_password: 'test-token',
+				p2_server: `127.0.0.1:${serverA.port}`,
+			}),
+		);
+		const firstDocs = upserts(first).filter((
+			doc,
+		): doc is NonNullable<typeof doc> => doc != null);
+		const oldIds = firstDocs
+			.filter((doc) =>
+				(doc.metadata as Record<string, unknown>).account_slot === 2
+			)
+			.map((doc) => doc.id);
+		assertEquals(oldIds.length, 1);
+		const firstState = first.at(-1)?.state as {
+			threads?: Record<string, { accountId?: string }>;
+		};
+		const oldThreads = Object.entries(firstState.threads ?? {})
+			.filter(([, thread]) =>
+				thread.accountId === 'backup1@example.com@127.0.0.1'
+			)
+			.map(([id]) => `mail:thread:${id}`);
+		assert(oldThreads.length > 0);
+
+		const second = await poll(
+			connector(server1.port, dataDir, firstState, 200, {
+				p2_provider: 'custom',
+				p2_username: 'backup2@example.com',
+				p2_password: 'test-token',
+				p2_server: `127.0.0.1:${serverB.port}`,
+			}),
+		);
+		const deleted = new Set(deletes(second));
+		for (const id of [...oldIds, ...oldThreads]) assert(deleted.has(id));
+		const newDocs = upserts(second).filter((
+			doc,
+		): doc is NonNullable<typeof doc> => doc != null).filter((doc) =>
+			(doc.metadata as Record<string, unknown>).account_slot === 2
+		);
+		assertEquals(newDocs.length, 1);
+		const secondState = second.at(-1)?.state as {
+			folders: Record<string, unknown>;
+			diagnostics: {
+				accounts: Record<string, { username?: string }>;
+			};
+			threads?: Record<string, { accountId?: string }>;
+		};
+		const oldNamespace = 'backup1@example.com@127.0.0.1#2#INBOX';
+		const newNamespace = 'backup2@example.com@127.0.0.1#2#INBOX';
+		assert(!(oldNamespace in secondState.folders));
+		assert(newNamespace in secondState.folders);
+		assertEquals(
+			secondState.diagnostics.accounts['2'].username,
+			'backup2@example.com',
+		);
+		const threads = Object.values(secondState.threads ?? {});
+		assert(
+			threads.every((thread) =>
+				thread.accountId !== 'backup1@example.com@127.0.0.1'
+			),
+		);
+	} finally {
+		await server1.close();
+		await serverA.close();
+		await serverB.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
+Deno.test('sync: changing only the password keeps the account', async () => {
+	const server = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		server.append('INBOX', 'Subject: keep\r\n\r\nK');
+		const first = await poll(connector(server.port, dataDir));
+		const firstState = first.at(-1)?.state;
+		const instance = connector(server.port, dataDir, firstState, 200, {
+			password: 'changed-token',
+		});
+		const results: PollResult[] = [];
+		let failed = false;
+		try {
+			for await (const result of instance.poll()) results.push(result);
+		} catch {
+			failed = true;
+		}
+		assert(failed, 'wrong password must fail the poll');
+		assertEquals(deletes(results).length, 0);
+	} finally {
+		await server.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
 });

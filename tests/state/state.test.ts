@@ -164,3 +164,24 @@ Deno.test('STATE-10 50 个文件夹的 state 仍远小于 64KiB', () => {
 	const bytes = estimateStateBytes(state);
 	assert(bytes < 64 * 1024, `state size ${bytes} must stay <64KiB`);
 });
+
+Deno.test('STATE-11 账号与线程归属在 normalize 中保留并收敛', () => {
+	const folder = createFolderState(1, 10, 0, Date.now(), 'a@example.com');
+	assertEquals(folder.accountId, 'a@example.com');
+	const state = normalizeState({
+		v: 1,
+		folders: { INBOX: { ...folder, accountId: 'a@example.com' } },
+		threads: {
+			t1: {
+				subject: 'S',
+				count: 60,
+				lastDate: '2026-12-09T00:00:00.000Z',
+				accountId: 'a@example.com',
+				ids: Array.from({ length: 80 }, (_, i) => `m${i}`),
+			},
+		},
+	});
+	assertEquals(state.folders.INBOX.accountId, 'a@example.com');
+	assertEquals(state.threads?.t1.accountId, 'a@example.com');
+	assertEquals(state.threads?.t1.ids?.length, 50);
+});

@@ -403,7 +403,7 @@ Deno.test('DOCX：fflate 解压 + <w:t> 取文本', async () => {
 	assertStringIncludes(result[0].text ?? '', '发票金额 39.63 元');
 });
 
-Deno.test('XLSX：v0.3 暂停提取（unsupported-type + v0.3.1 说明）', async () => {
+Deno.test('XLSX：暂停提取（unsupported-type + 暂未开启说明）', async () => {
 	const result = await extractAttachments([{
 		filename: 'invoice.xlsx',
 		mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -415,7 +415,7 @@ Deno.test('XLSX：v0.3 暂停提取（unsupported-type + v0.3.1 说明）', asyn
 	assertEquals(ENABLE_XLSX, false);
 	assertEquals(result[0].skipped, true);
 	assertEquals(result[0].reason, 'unsupported-type');
-	assertStringIncludes(result[0].note ?? '', 'v0.3.1');
+	assertStringIncludes(result[0].note ?? '', '暂未开启');
 });
 
 Deno.test('TXT：UTF-8 与 GB18030 都能正确解码', async () => {

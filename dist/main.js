@@ -79750,6 +79750,9 @@ var PostalMime = class _PostalMime {
   }
 };
 
+// src/gen/version.ts
+var MANIFEST_VERSION = "0.3.3";
+
 // src/imap/state.ts
 var STATE_VERSION = 1;
 var DEFAULT_FULL_SCAN_INTERVAL_MS = 24 * 60 * 60 * 1e3;
@@ -79777,10 +79780,13 @@ function toSinceDays(value) {
 function initialLastUid(uidNext) {
   return Math.max(0, toUid(uidNext) - 1);
 }
-function createFolderState(uidValidity, uidNext, sinceDays, now = Date.now()) {
+function createFolderState(uidValidity, uidNext, sinceDays, now = Date.now(), accountId) {
   const lastUid = initialLastUid(uidNext);
   return {
     uidValidity: String(uidValidity),
+    ...accountId ? {
+      accountId
+    } : {},
     lastUid,
     lastFullScanAt: new Date(now).toISOString(),
     pollsSinceFullScan: 0,
@@ -79816,6 +79822,9 @@ function normalizeState(raw) {
     } : void 0;
     folders[key2] = {
       uidValidity,
+      ...typeof folder.accountId === "string" && folder.accountId.trim() ? {
+        accountId: folder.accountId.trim()
+      } : {},
       lastUid,
       lastFullScanAt: typeof folder.lastFullScanAt === "string" ? folder.lastFullScanAt : void 0,
       pollsSinceFullScan: Math.max(0, toUid(folder.pollsSinceFullScan)),
@@ -79930,7 +79939,10 @@ function normalizeThreads(raw) {
       subject: value.subject,
       count: toUid(value.count),
       lastDate: value.lastDate,
-      ids: Array.isArray(value.ids) ? value.ids.filter((item2) => typeof item2 === "string") : []
+      ...typeof value.accountId === "string" && value.accountId.trim() ? {
+        accountId: value.accountId.trim()
+      } : {},
+      ids: Array.isArray(value.ids) ? value.ids.filter((item2) => typeof item2 === "string").slice(-50) : []
     };
   }
   return out;
@@ -133509,7 +133521,7 @@ async function extractAttachments(parts, opts = {}) {
         ...base,
         skipped: true,
         reason: "unsupported-type",
-        note: "XLSX \u63D0\u53D6\u5728 v0.3 \u6682\u505C\uFF0Cv0.3.1 \u518D\u5F00"
+        note: "XLSX \u63D0\u53D6\u6682\u672A\u5F00\u542F"
       });
       continue;
     }
@@ -133880,6 +133892,14 @@ async function saveSnapshot(dataDir, folder, snapshot) {
     await Deno.rename(tmp, path);
   }
 }
+async function removeSnapshot(dataDir, folder) {
+  const path = await snapshotPath(dataDir, folder);
+  try {
+    await Deno.remove(path);
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+}
 async function resetSnapshot(dataDir, folder, uidValidity) {
   const snapshot = emptySnapshot(uidValidity);
   await saveSnapshot(dataDir, folder, snapshot);
@@ -133928,6 +133948,17 @@ var ImapMailConnector = class extends Connector {
     state.diagnostics ??= {
       accounts: {}
     };
+    const activeSlots = new Set(config.accounts.map((account) => account.slot));
+    for (const [key2, entry] of Object.entries(state.diagnostics.accounts)) {
+      if (activeSlots.has(entry.slot)) continue;
+      yield* this.#cleanupAccount(state, key2, entry);
+    }
+    for (const account of config.accounts) {
+      const entry = state.diagnostics.accounts[String(account.slot)];
+      if (!entry?.username || !entry.host) continue;
+      if (`${entry.username}@${entry.host}` === account.accountId) continue;
+      yield* this.#cleanupAccount(state, String(account.slot), entry);
+    }
     for (const account of config.accounts) {
       const key2 = String(account.slot);
       const entry = state.diagnostics.accounts[key2] ?? {
@@ -133970,16 +134001,43 @@ var ImapMailConnector = class extends Connector {
           signal
         });
         const folders = await session.list();
-        const budget = {
-          remaining: config.maxMessages
-        };
+        const resolved = [];
         for (const requested of config.folders) {
-          signal.throwIfAborted();
           const folder = resolveFolder(requested, folders);
           if (!folder) {
             throw new Error(`\u627E\u4E0D\u5230\u6587\u4EF6\u5939 "${requested}"\u3002\u670D\u52A1\u5668\u4E0A\u7684\u6587\u4EF6\u5939\uFF1A${folders.map((item) => item.decoded).join("\u3001") || "(\u65E0)"}`);
           }
           const namespace = account.slot === 1 ? folder.wire : `${account.accountId}#${account.slot}#${folder.wire}`;
+          resolved.push({
+            folder,
+            namespace
+          });
+        }
+        const activeNamespaces = new Set(resolved.map((item) => folderKey(item.namespace)));
+        for (const [key2, folderState] of Object.entries(state.folders)) {
+          if (folderState.accountId !== account.accountId) continue;
+          if (activeNamespaces.has(key2)) continue;
+          const snapshot = await loadSnapshot(this.dataDir, key2);
+          if (snapshot.status === "ok") {
+            yield* this.#deleteBatches(docIdsForUids(snapshot.snapshot, snapshot.snapshot.entries.keys()));
+          }
+          await removeSnapshot(this.dataDir, key2);
+          delete state.folders[key2];
+          const diagEntry = state.diagnostics?.accounts[String(account.slot)];
+          if (diagEntry) {
+            for (const namespace of Object.keys(diagEntry.folders)) {
+              if (folderKey(namespace) === key2) {
+                delete diagEntry.folders[namespace];
+              }
+            }
+          }
+          console.info(`IMAP: \u8D26\u53F7 ${account.slot} \u6587\u4EF6\u5939 ${key2} \u5DF2\u4E0D\u5728\u914D\u7F6E\u4E2D\uFF0C\u5220\u9664\u5176\u6587\u6863`);
+        }
+        const budget = {
+          remaining: config.maxMessages
+        };
+        for (const { folder, namespace } of resolved) {
+          signal.throwIfAborted();
           currentNamespace = namespace;
           console.info(`IMAP: \u8D26\u53F7 ${account.slot} (${account.username}) syncing ${folder.decoded}`);
           yield* this.#syncFolder({
@@ -134048,31 +134106,39 @@ var ImapMailConnector = class extends Connector {
     let snapshotState = snapshot.status === "ok" ? snapshot.snapshot : null;
     const validityChanged = folderState != null && folderState.uidValidity !== validity;
     const uidNextRolledBack = folderState != null && needsUidNextReset(folderState, status.uidNext);
-    if (validityChanged || uidNextRolledBack) {
+    const accountChanged = folderState?.accountId !== void 0 && folderState.accountId !== account.accountId;
+    if (validityChanged || uidNextRolledBack || accountChanged) {
       const known = snapshotState?.entries ?? /* @__PURE__ */ new Map();
       if (!snapshotState || known.size === 0) {
-        console.info(`IMAP: \u8D26\u53F7 ${account.slot} ${folder.decoded} UIDVALIDITY \u53D8\u5316\u4F46\u672C\u5730 UID \u5FEB\u7167\u7F3A\u5931/\u4E3A\u7A7A\uFF0C\u65E7\u6587\u6863\u672A\u80FD\u5220\u9664\uFF1B\u91CD\u5EFA\u540E\u53EF\u80FD\u6709\u6B8B\u7559\uFF0C\u53EF\u5728 Gety \u91CC\u6267\u884C\u300C\u91CD\u5EFA\u7D22\u5F15\u300D`);
+        console.info(`IMAP: \u8D26\u53F7 ${account.slot} ${folder.decoded} \u8D26\u53F7\u6216 UIDVALIDITY \u53D8\u5316\u4F46\u672C\u5730 UID \u5FEB\u7167\u7F3A\u5931/\u4E3A\u7A7A\uFF0C\u65E7\u6587\u6863\u672A\u80FD\u5220\u9664\uFF1B\u91CD\u5EFA\u540E\u53EF\u80FD\u6709\u6B8B\u7559\uFF0C\u53EF\u5728 Gety \u91CC\u6267\u884C\u300C\u91CD\u5EFA\u7D22\u5F15\u300D`);
       }
       yield* this.#deleteBatches(docIdsForUids({
         uidValidity: folderState?.uidValidity ?? "",
         entries: known
       }, known.keys()));
       snapshotState = await resetSnapshot(this.dataDir, namespace, validity);
-      folderState = createFolderState(validity, status.uidNext, config.sinceDays);
+      folderState = createFolderState(validity, status.uidNext, config.sinceDays, Date.now(), account.accountId);
       state.folders[key2] = folderState;
-      console.info(`IMAP: \u8D26\u53F7 ${account.slot} ${folder.decoded} uidvalidity -> ${validity}, rebuilt`);
+      console.info(`IMAP: \u8D26\u53F7 ${account.slot} ${folder.decoded} ${accountChanged ? `account -> ${account.accountId}` : `uidvalidity -> ${validity}`}, rebuilt`);
     } else if (!folderState) {
       if (snapshotState && snapshotState.uidValidity !== validity) {
         snapshotState = await resetSnapshot(this.dataDir, namespace, validity);
       } else if (!snapshotState) {
         snapshotState = await resetSnapshot(this.dataDir, namespace, validity);
       }
-      folderState = createFolderState(validity, status.uidNext, config.sinceDays);
+      folderState = createFolderState(validity, status.uidNext, config.sinceDays, Date.now(), account.accountId);
       state.folders[key2] = folderState;
       console.info(`IMAP: \u8D26\u53F7 ${account.slot} ${folder.decoded} first sync from UID ${folderState.lastUid}`);
     } else if (needsUidValidityReset(state, namespace, validity)) {
       snapshotState = await resetSnapshot(this.dataDir, namespace, validity);
-      folderState = createFolderState(validity, status.uidNext, config.sinceDays);
+      folderState = createFolderState(validity, status.uidNext, config.sinceDays, Date.now(), account.accountId);
+      state.folders[key2] = folderState;
+    }
+    if (folderState && folderState.accountId !== account.accountId) {
+      folderState = {
+        ...folderState,
+        accountId: account.accountId
+      };
       state.folders[key2] = folderState;
     }
     if (!snapshotState) {
@@ -134140,7 +134206,7 @@ var ImapMailConnector = class extends Connector {
       if (removed.length >= threshold && removed.length > 0) {
         yield* this.#deleteBatches(docIdsForUids(snapshotState, snapshotState.entries.keys()));
         snapshotState = await resetSnapshot(this.dataDir, namespace, validity);
-        folderState = createFolderState(validity, status.uidNext, config.sinceDays);
+        folderState = createFolderState(validity, status.uidNext, config.sinceDays, Date.now(), account.accountId);
         state.folders[key2] = folderState;
         console.info(`IMAP: \u8D26\u53F7 ${account.slot} ${folder.decoded} ${removed.length} uids vanished, treated as rebuild`);
       } else {
@@ -134173,6 +134239,44 @@ var ImapMailConnector = class extends Connector {
         updates: slice.map((id) => del(id))
       };
     }
+  }
+  /** 旧账号身份失效（移出配置或同槽位换邮箱）：删文档、快照、线程父文档与诊断。 */
+  async *#cleanupAccount(state, key2, entry) {
+    const accountId = `${entry.username}@${entry.host}`;
+    const namespaces = /* @__PURE__ */ new Set();
+    for (const namespace of Object.keys(entry.folders)) {
+      namespaces.add(folderKey(namespace));
+    }
+    for (const [folder, folderState] of Object.entries(state.folders)) {
+      if (folderState.accountId === accountId) {
+        namespaces.add(folderKey(folder));
+      }
+    }
+    let deleted = 0;
+    for (const namespace of namespaces) {
+      const snapshot = await loadSnapshot(this.dataDir, namespace);
+      if (snapshot.status === "ok") {
+        const ids = docIdsForUids(snapshot.snapshot, snapshot.snapshot.entries.keys());
+        deleted += ids.length;
+        yield* this.#deleteBatches(ids);
+      } else if (snapshot.status === "invalid") {
+        console.info(`IMAP: \u8D26\u53F7 ${entry.slot} ${namespace} UID \u5FEB\u7167\u635F\u574F\uFF0C\u65E7\u6587\u6863\u53EF\u80FD\u6B8B\u7559\uFF1B\u53EF\u5728 Gety \u91CC\u6267\u884C\u300C\u91CD\u5EFA\u7D22\u5F15\u300D`);
+      }
+      await removeSnapshot(this.dataDir, namespace);
+      delete state.folders[namespace];
+    }
+    const threads = state.threads ?? {};
+    for (const [threadId, thread] of Object.entries(threads)) {
+      if (thread.accountId !== accountId) continue;
+      yield {
+        updates: [
+          del(`mail:thread:${threadId}`)
+        ]
+      };
+      delete threads[threadId];
+    }
+    delete state.diagnostics?.accounts[key2];
+    console.info(`IMAP: \u8D26\u53F7 ${entry.slot} \u65E7\u8D26\u53F7\u72B6\u6001\u5DF2\u6E05\u7406\uFF0C\u5220\u9664 ${deleted} \u7BC7\u6587\u6863\u53CA\u672C\u5730\u72B6\u6001`);
   }
   async #rebuildSnapshot(session, namespace, uidValidity, account, folder) {
     const uids = await session.searchAll();
@@ -134452,7 +134556,9 @@ function updateThreadState(state, threadId, doc, metadata) {
   const date = doc.doc_updated_at ?? (/* @__PURE__ */ new Date()).toISOString();
   const previous = state.threads[threadId];
   const dedupeKey = typeof metadata.message_id === "string" && metadata.message_id.trim() ? metadata.message_id.trim() : doc.id;
+  const accountId = typeof metadata.account_id === "string" ? metadata.account_id.trim() : "";
   if (previous?.ids?.includes(dedupeKey)) {
+    if (accountId && !previous.accountId) previous.accountId = accountId;
     return;
   }
   if (!previous && Object.keys(state.threads).length >= 2e3) {
@@ -134468,6 +134574,9 @@ function updateThreadState(state, threadId, doc, metadata) {
     subject,
     count: (previous?.count ?? 0) + 1,
     lastDate: previous && previous.lastDate > date ? previous.lastDate : date,
+    ...previous?.accountId || accountId ? {
+      accountId: previous?.accountId ?? accountId
+    } : {},
     ids
   };
   enforceThreadIdBudget(state);
@@ -134790,7 +134899,7 @@ function normalizeConfig(config) {
     sinceDays,
     maxMessages,
     verifyTls,
-    appVersion: "0.3.0"
+    appVersion: MANIFEST_VERSION || "0.0.0"
   };
 }
 function buildAccount(slot, input) {

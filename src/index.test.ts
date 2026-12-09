@@ -1,6 +1,9 @@
 import { assert, assertEquals } from 'jsr:@std/assert@1';
+import manifest from '../manifest.json' with { type: 'json' };
 import { __testing } from './index.ts';
+import { MANIFEST_VERSION } from './gen/version.ts';
 import { parseServer } from './imap/provider.ts';
+import type { ManifestConfig } from './gen/manifest.d.ts';
 
 Deno.test('doc id is stable for the same account/folder/validity/uid', async () => {
 	const first = await __testing.docIdFor('a@example.com', 'INBOX', '1', 42);
@@ -29,4 +32,20 @@ Deno.test('parseServer defaults to 993 and validates input', () => {
 		failed = true;
 	}
 	assert(failed);
+});
+
+Deno.test('version: IMAP ID reports the manifest version', () => {
+	assertEquals(MANIFEST_VERSION, manifest.version);
+	const config = __testing.normalizeConfig({
+		provider: 'custom',
+		username: 'a@example.com',
+		password: 'test-token',
+		server: 'imap.example.com:993',
+		folders: 'INBOX',
+		since_days: 90,
+		max_messages: 200,
+		verify_tls: true,
+		extract_attachments: true,
+	} as unknown as ManifestConfig);
+	assertEquals(config.appVersion, manifest.version);
 });
