@@ -1,5 +1,5 @@
 {
-	"name": "xiaolv-imap-mail",
+	"name": "xiaolv-gety-imap-mail",
 	"version": "0.3.3",
 	"description": "只读同步 IMAP 邮箱（163/126/QQ/Gmail/iCloud/Fastmail/自建），可选 3 个账号，按账单/发票/通知等类别整理并索引为 Markdown。Index IMAP mailboxes as searchable Markdown documents.",
 	"license": "Apache-2.0",

@@ -16,8 +16,8 @@
 安装方式（三选一）：
 
 - **npm（0.3.3 起，发布后生效）**：在 Gety「连接器 → 从远程安装 → npm」填
-  `xiaolv-imap-mail@0.3.3`，或运行
-  `gety connector install --npm xiaolv-imap-mail@0.3.3`（命令以发布核对为准）。
+  `xiaolv-gety-imap-mail@0.3.3`，或运行
+  `gety connector install --npm xiaolv-gety-imap-mail@0.3.3`（命令以发布核对为准）。
 - **GitHub Release**：在 Gety「连接器 → 从远程安装 → GitHub」填
   `xiaolv-suite/gety-imap-mail`，或运行
   `gety connector install --github xiaolv-suite/gety-imap-mail`（装最新
