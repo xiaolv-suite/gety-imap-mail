@@ -1461,7 +1461,7 @@ export function normalizeConfig(config: ManifestConfig): NormalizedConfig {
 
 	return {
 		accounts,
-		extractAttachments: config.extract_attachments !== false,
+		extractAttachments: config.extract_attachments === true,
 		folders,
 		sinceDays,
 		maxMessages,

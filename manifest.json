@@ -1,7 +1,7 @@
 {
 	"id": "xiaolv-imap-mail",
 	"name": "IMAP 邮箱",
-	"version": "0.3.3",
+	"version": "0.3.4",
 	"min_gety_app_version": "0.7.0",
 	"sync_version": 3,
 	"capabilities": [
@@ -149,8 +149,8 @@
 				"id": "extract_attachments",
 				"title": "提取附件文本",
 				"type": "checkbox",
-				"default_value": true,
-				"description": "仅提取 PDF/DOCX/TXT 与发票 XML 的文本用于搜索，不能下载附件；XLSX 暂未开启；关闭后只列附件名。"
+				"default_value": false,
+				"description": "勾选后才提取附件文本：仅提取 PDF/DOCX/TXT 与发票 XML 的文本用于搜索，不能下载附件；XLSX 暂未开启；不勾选只列附件名。"
 			},
 			{
 				"id": "p2_provider",

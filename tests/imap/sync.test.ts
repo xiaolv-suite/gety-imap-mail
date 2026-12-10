@@ -619,7 +619,9 @@ Deno.test('sync: extracts text attachments and lists all names', async () => {
 			new URL('../fixtures/mail/mixed-attachments.eml', import.meta.url),
 		);
 		server.append('INBOX', raw);
-		const results = await poll(connector(server.port, dataDir));
+		const results = await poll(connector(server.port, dataDir, null, 200, {
+			extract_attachments: true,
+		}));
 		const docs = upserts(results).filter((doc) => doc != null);
 		assertEquals(docs.length, 1);
 		const content = docs[0].content ?? '';
@@ -661,6 +663,30 @@ Deno.test('sync: extract_attachments=false lists names without text', async () =
 	}
 });
 
+Deno.test('sync: default config lists names without attachment text', async () => {
+	const server = await startFakeImap({
+		tls: { cert, key },
+		username: 'demo@example.com',
+		password: 'test-token',
+	});
+	const dataDir = await Deno.makeTempDir();
+	try {
+		const raw = await Deno.readFile(
+			new URL('../fixtures/mail/mixed-attachments.eml', import.meta.url),
+		);
+		server.append('INBOX', raw);
+		// 未配置 extract_attachments：缺省必须按关闭处理。
+		const results = await poll(connector(server.port, dataDir));
+		const docs = upserts(results).filter((doc) => doc != null);
+		const content = docs[0].content ?? '';
+		assert(content.includes('报价.csv'));
+		assert(!content.includes('### 报价.csv 文本'));
+	} finally {
+		await server.close();
+		await Deno.remove(dataDir, { recursive: true });
+	}
+});
+
 Deno.test('sync: extracts PDF invoice text into content', async () => {
 	const server = await startFakeImap({
 		tls: { cert, key },
@@ -673,7 +699,9 @@ Deno.test('sync: extracts PDF invoice text into content', async () => {
 			new URL('../fixtures/mail/pdf-attachment.eml', import.meta.url),
 		);
 		server.append('INBOX', raw);
-		const results = await poll(connector(server.port, dataDir));
+		const results = await poll(connector(server.port, dataDir, null, 200, {
+			extract_attachments: true,
+		}));
 		const docs = upserts(results).filter((doc) => doc != null);
 		const content = docs[0].content ?? '';
 		assert(content.includes('Invoice INV-2026-001'));
@@ -696,7 +724,9 @@ Deno.test('sync: disabled XLSX shows the note', async () => {
 			new URL('../fixtures/mail/xlsx-attachment.eml', import.meta.url),
 		);
 		server.append('INBOX', raw);
-		const results = await poll(connector(server.port, dataDir));
+		const results = await poll(connector(server.port, dataDir, null, 200, {
+			extract_attachments: true,
+		}));
 		const docs = upserts(results).filter((doc) => doc != null);
 		const content = docs[0].content ?? '';
 		assert(content.includes('sheet.xlsx'));
@@ -719,7 +749,9 @@ Deno.test('sync: attachment text and names are redacted', async () => {
 			new URL('../fixtures/mail/redact-attachment.eml', import.meta.url),
 		);
 		server.append('INBOX', raw);
-		const results = await poll(connector(server.port, dataDir));
+		const results = await poll(connector(server.port, dataDir, null, 200, {
+			extract_attachments: true,
+		}));
 		const docs = upserts(results).filter((doc) => doc != null);
 		const payload = JSON.stringify(docs[0]);
 		assert(!payload.includes('4111111111111111'), 'card number leaked');
@@ -747,7 +779,9 @@ Deno.test('sync: OTP attachment redacts card and OTP, keeps invoice/date', async
 			),
 		);
 		server.append('INBOX', raw);
-		const results = await poll(connector(server.port, dataDir));
+		const results = await poll(connector(server.port, dataDir, null, 200, {
+			extract_attachments: true,
+		}));
 		const docs = upserts(results).filter((doc) => doc != null);
 		const payload = JSON.stringify(docs[0]);
 		assert(!payload.includes('4111111111111111'), 'card number leaked');
@@ -772,7 +806,9 @@ Deno.test('sync: four-digit OTP and invalid dates are redacted', async () => {
 			new URL('../fixtures/mail/otp-four-digit.eml', import.meta.url),
 		);
 		server.append('INBOX', raw);
-		const results = await poll(connector(server.port, dataDir));
+		const results = await poll(connector(server.port, dataDir, null, 200, {
+			extract_attachments: true,
+		}));
 		const docs = upserts(results).filter((doc) => doc != null);
 		const payload = JSON.stringify(docs[0]);
 		assert(!payload.includes('2025'), 'four-digit OTP/invalid date leaked');

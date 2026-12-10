@@ -79751,7 +79751,7 @@ var PostalMime = class _PostalMime {
 };
 
 // src/gen/version.ts
-var MANIFEST_VERSION = "0.3.3";
+var MANIFEST_VERSION = "0.3.4";
 
 // src/imap/state.ts
 var STATE_VERSION = 1;
@@ -134894,7 +134894,7 @@ function normalizeConfig(config) {
   }
   return {
     accounts,
-    extractAttachments: config.extract_attachments !== false,
+    extractAttachments: config.extract_attachments === true,
     folders,
     sinceDays,
     maxMessages,
